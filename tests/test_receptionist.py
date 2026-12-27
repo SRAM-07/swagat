@@ -47,6 +47,7 @@ def test_free_slots_respect_capacity_and_hours(ctx):
 
 
 def test_closed_day_offers_other_days(ctx):
+    ctx.biz.hours["monday"] = None  # pretend Monday is the weekly holiday
     today = now_local(ctx.biz).date()
     monday = today + timedelta(days=(7 - today.weekday()) % 7 or 7)
     r = run_tool(ctx, "check_availability", {"service": "Facial", "date": monday.isoformat()})
