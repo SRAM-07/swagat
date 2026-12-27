@@ -32,6 +32,7 @@ def an_open_day(biz):
 
 
 def test_free_slots_respect_capacity_and_hours(ctx):
+    ctx.biz.capacity = 2
     day = an_open_day(ctx.biz)
     slots = free_slots(ctx.biz, ctx.store, day, 30, now_local(ctx.biz), limit=1000)
     assert slots and all(s.date() == day for s in slots)
@@ -204,3 +205,96 @@ def test_call_me_checks_token_and_number(settings):
     assert client.post("/api/call-me?token=tok", json={"to": "98000"}).status_code == 400
     # Valid request, but Twilio is not configured in tests.
     assert client.post("/api/call-me?token=tok", json={"to": CALLER}).status_code == 503
+
+
+# --- waitlist auto-fill ------------------------------------------------------------------------
+
+def waitlist_app(settings, script):
+    dialled = []
+
+    async def fake_generate(contents, config):
+        return script.pop(0)
+
+    def fake_dialer(to, offer_id):
+        dialled.append((to, offer_id))
+        return f"CAoffer{offer_id}"
+
+    app = create_app(settings, generate=fake_generate, dialer=fake_dialer)
+    app.state.waitlister.run_inline = True
+    return TestClient(app), dialled
+
+
+def test_cancellation_calls_waitlist_and_fills_the_slot(settings, monkeypatch):
+    monkeypatch.setattr("receptionist.main.asyncio.sleep", _no_sleep)
+    biz = load_business()
+    day = an_open_day(biz).isoformat()
+    PRIYA, ANU = "+919800000005", "+919800000006"
+    script = [
+        # Ravi books the only chair at 18:00
+        model_turn(call("book_appointment", customer_name="Ravi", service="Haircut (men)", date=day, time="18:00")),
+        model_turn(text("Booked.")),
+        # Priya wants 18:00, it is full, she joins the waitlist (evening only)
+        model_turn(call("join_waitlist", customer_name="Priya", service="Haircut (men)", date=day,
+                        earliest_time="17:00", latest_time="20:00")),
+        model_turn(text("You're on the waitlist.")),
+        # Anu joins too, but only for the morning, so she must not be called for 18:00
+        model_turn(call("join_waitlist", customer_name="Anu", service="Haircut (men)", date=day, latest_time="12:00")),
+        model_turn(text("You're on the waitlist.")),
+        # Swagat calls Priya; she says yes
+        model_turn(call("accept_offer")),
+        model_turn(text("Done, see you at six!")),
+    ]
+    client, dialled = waitlist_app(settings, script)
+
+    def talk(caller, sid, words, extra=None):
+        with client.websocket_connect("/ws") as ws:
+            ws.send_text(json.dumps({"type": "setup", "callSid": sid, "from": caller, **(extra or {})}))
+            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": words, "last": True}))
+            return json.loads(ws.receive_text())["token"]
+
+    talk(CALLER, "CA1", "book 6pm")
+    talk(PRIYA, "CA2", "6pm please, else waitlist")
+    talk(ANU, "CA3", "morning waitlist")
+    assert dialled == []
+
+    ref = client.get("/api/state").json()["bookings"][0]["ref"]
+    assert client.post(f"/api/bookings/{ref}/cancel").json() == {"cancelled": ref}
+    assert len(dialled) == 1 and dialled[0][0] == PRIYA
+    offer_id = dialled[0][1]
+
+    twiml = client.post(f"/twiml?offer={offer_id}", data={"Direction": "outbound-api", "From": "+17312510297", "To": PRIYA}).text
+    assert "Hi Priya" in twiml and "waitlist" in twiml and f'name="offer" value="{offer_id}"' in twiml
+
+    reply = talk(PRIYA, "CAoffer", "yes!", {"to": PRIYA, "from": "+17312510297", "direction": "outbound-api",
+                                             "customParameters": {"offer": str(offer_id)}})
+    assert reply == "Done, see you at six!"
+    state = client.get("/api/state").json()
+    live = [b for b in state["bookings"] if b["status"] == "booked"]
+    assert len(live) == 1 and live[0]["customer_name"] == "Priya" and live[0]["start"].endswith("18:00:00")
+    assert state["offers"][0]["status"] == "accepted"
+    assert len(dialled) == 1  # nobody else was called
+
+
+def test_declines_and_missed_calls_move_down_the_list(settings):
+    biz = load_business()
+    day = an_open_day(biz).isoformat()
+    client, dialled = waitlist_app(settings, [])
+    store, wl = client.app.state.store, client.app.state.waitlister
+    for i, name in enumerate(["A", "B", "C", "D"]):
+        store.add_waitlist(customer_name=name, phone=f"+91980000010{i}", service="Facial", minutes=60, day=day,
+                           earliest=None, latest=None, language="english")
+    start = datetime.fromisoformat(f"{day}T15:00")
+    wl.slot_freed(start, 60)
+    assert [d[0][-1] for d in dialled] == ["0"]
+    # A doesn't pick up: Twilio's status callback moves on to B
+    client.post(f"/offer-status?offer={dialled[0][1]}", data={"CallStatus": "no-answer"})
+    assert [d[0][-1] for d in dialled] == ["0", "1"]
+    # Answering machine for B: hang up and move on to C
+    assert "<Hangup/>" in client.post(f"/twiml?offer={dialled[1][1]}", data={"AnsweredBy": "machine_start"}).text
+    assert [d[0][-1] for d in dialled] == ["0", "1", "2"]
+    # C declines: we stop after three people for one slot
+    wl.offer_finished(dialled[2][1], "declined")
+    assert len(dialled) == 3
+    # A late duplicate callback changes nothing
+    client.post(f"/offer-status?offer={dialled[0][1]}", data={"CallStatus": "completed"})
+    assert len(dialled) == 3
