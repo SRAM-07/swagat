@@ -12,6 +12,7 @@ Most small shops in India miss calls while they are busy with a customer, and ma
 
 - **Switches language mid-call.** Start in English, say something in Hindi, and the voice and speech recognition switch to Hindi (Devanagari replies spoken by a Hindi voice). Switch back any time.
 - **Fills cancelled slots by itself.** When a slot is full, callers can join a waitlist. The moment a booking is cancelled, Swagat **phones the waitlisted customers one by one** ("a 6 PM slot just opened, want it?") and books the first one who says yes. Voicemail and missed calls are skipped automatically, and it never rings more than three people for one slot.
+- **Calls customers the day before.** Every evening Swagat phones tomorrow's customers: "quick reminder about your haircut tomorrow at 6, still coming?" They can confirm, cancel or move it by voice, and a cancellation goes straight to the waitlist. No answer means an SMS reminder instead. The owner can also press **Remind** on any booking.
 - **Books real slots.** Checks opening hours, service length, how many chairs are free and the booking window. It never offers a time it has not checked, and re-checks the slot at the moment of booking, so two callers cannot get the same chair.
 - **Knows returning callers.** Greets them by name and knows their upcoming bookings.
 - **Cancels and reschedules safely.** Callers can only change bookings made from their own number. A failed reschedule keeps the original booking.
@@ -41,6 +42,7 @@ Caller ──► Twilio number ──► POST /twiml ──► <ConversationRela
 - `receptionist/tools.py`: the actions, with all checks done in code, not left to the model.
 - `receptionist/scheduling.py`: hours, capacity and free-slot logic.
 - `receptionist/waitlist.py`: outbound offer calls that refill cancelled slots.
+- `receptionist/reminders.py`: day-before reminder calls with an SMS fallback.
 - `business.yaml`: everything about the business. Edit it to use Swagat for any shop.
 
 ## Run it
