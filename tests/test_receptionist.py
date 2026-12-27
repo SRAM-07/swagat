@@ -306,3 +306,66 @@ def test_waitlist_needs_a_real_name(ctx):
     r = run_tool(ctx, "join_waitlist", {"customer_name": "Guest", "service": "Facial", "date": day})
     assert r["joined"] is False and "name" in r["reason"]
     assert run_tool(ctx, "join_waitlist", {"customer_name": "asha", "service": "Facial", "date": day})["name"] == "Asha"
+
+
+# --- reminder calls ----------------------------------------------------------------------------
+
+def test_reminder_call_cancels_and_hands_the_slot_to_the_waitlist(settings, monkeypatch):
+    monkeypatch.setattr("receptionist.main.asyncio.sleep", _no_sleep)
+    biz = load_business()
+    day = an_open_day(biz)
+    script = [
+        model_turn(call("cancel_appointment", reference="REF")),
+        model_turn(text("No problem, I've cancelled it.")),
+    ]
+
+    async def fake_generate(contents, config):
+        turn = script.pop(0)
+        for p in turn.candidates[0].content.parts:   # fill in the real booking reference
+            if p.function_call and p.function_call.args.get("reference") == "REF":
+                p.function_call.args["reference"] = ref
+        return turn
+
+    reminder_calls, offer_calls = [], []
+    app = create_app(settings, generate=fake_generate, background=False,
+                     dialer=lambda to, oid: offer_calls.append(to) or "CAo",
+                     reminder_dialer=lambda to, r: reminder_calls.append((to, r)) or "CAr")
+    app.state.waitlister.run_inline = app.state.reminders.run_inline = True
+    client, store = TestClient(app), app.state.store
+    start = datetime.combine(day, datetime.min.time()).replace(hour=18)
+    ref = store.create_booking(customer_name="Ravi", phone=CALLER, service="Haircut (men)", start=start, minutes=30,
+                               language="hindi", call_sid="x", is_free=lambda: True)["ref"]
+    store.add_waitlist(customer_name="Priya", phone="+919800000005", service="Haircut (men)", minutes=30,
+                       day=day.isoformat(), earliest=None, latest=None, language="english")
+
+    assert client.post(f"/api/bookings/{ref}/remind").json() == {"reminding": ref}
+    assert reminder_calls == [(CALLER, ref)]
+    twiml = client.post(f"/twiml?reminder={ref}", data={"Direction": "outbound-api", "To": CALLER}).text
+    assert "Ravi" in twiml and 'language="hi-IN"' in twiml and f'name="reminder" value="{ref}"' in twiml
+
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CArem", "from": "+17312510297", "to": CALLER,
+                                 "direction": "outbound-api", "customParameters": {"reminder": ref}}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "मैं नहीं आ पाऊँगा", "last": True}))
+        assert "cancelled" in json.loads(ws.receive_text())["token"]
+    b = store.get_booking(ref)
+    assert b["status"] == "cancelled" and b["reminder_status"] == "cancelled"
+    assert offer_calls == ["+919800000005"]   # the freed slot went straight to the waitlist
+
+
+def test_run_due_reminds_tomorrow_once_and_falls_back_to_sms(settings):
+    app = create_app(settings, generate=None or (lambda c, k: None), background=False,
+                     reminder_dialer=lambda to, r: "CAr")
+    app.state.reminders.run_inline = True
+    store, rem = app.state.store, app.state.reminders
+    tomorrow = (now_local(app.state.biz) + timedelta(days=1)).date()
+    if not app.state.biz.hours[["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"][tomorrow.weekday()]]:
+        return
+    start = datetime.combine(tomorrow, datetime.min.time()).replace(hour=12)
+    ref = store.create_booking(customer_name="Asha", phone=CALLER, service="Facial", start=start, minutes=60,
+                               language="english", call_sid="x", is_free=lambda: True)["ref"]
+    assert rem.run_due() == 1 and rem.run_due() == 0      # only once
+    rem.finished(ref, "no_answer")
+    assert store.get_booking(ref)["reminder_status"] == "no_answer"
+    rem.finished(ref, "no_decision")                       # late callbacks change nothing
+    assert store.get_booking(ref)["reminder_status"] == "no_answer"
