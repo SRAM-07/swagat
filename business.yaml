@@ -16,13 +16,14 @@ booking_window_days: 14
 
 # 24-hour times. Leave a day out, or set it to closed, to mark it closed.
 hours:
-  monday: closed
+  monday: "10:00-20:00"
   tuesday: "10:00-20:00"
   wednesday: "10:00-20:00"
   thursday: "10:00-20:00"
   friday: "10:00-20:00"
   saturday: "09:00-21:00"
   sunday: "09:00-18:00"
+  # Example of a weekly holiday: set a day to closed, e.g.  tuesday: closed
 
 services:
   - name: Haircut (men)
