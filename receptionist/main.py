@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 from html import escape
 from xml.sax.saxutils import quoteattr
@@ -20,6 +21,7 @@ from .scheduling import now_local
 from .store import Store
 from .tools import CallContext
 from .waitlist import Waitlister
+from .reminders import Reminders
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("swagat")
@@ -27,12 +29,14 @@ log = logging.getLogger("swagat")
 LANGS = {"english": "en-IN", "hindi": "hi-IN"}
 
 
-def create_app(settings: Settings | None = None, generate=None, business_file=None, dialer=None) -> FastAPI:
+def create_app(settings: Settings | None = None, generate=None, business_file=None, dialer=None,
+               reminder_dialer=None, background: bool = True) -> FastAPI:
     settings = settings or Settings()
     biz = load_business(business_file)
     store = Store(settings.db_path, tz=biz.tz)
     notifier = Notifier(settings)
     waitlister = Waitlister(biz, settings, store, notifier, dialer=dialer)
+    reminders = Reminders(biz, settings, store, notifier, dialer=reminder_dialer)
     greetings: dict[str, str] = {}  # CallSid -> welcome greeting, so it shows in the transcript
 
     if generate is None:
@@ -42,9 +46,19 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             raise RuntimeError("Set GOOGLE_API_KEY (get one free at https://aistudio.google.com/app/apikey)")
         generate = gemini_generate(genai.Client(api_key=settings.google_api_key), settings.gemini_model)
 
-    app = FastAPI(title="Swagat AI receptionist")
+    @asynccontextmanager
+    async def lifespan(_app):
+        task = asyncio.create_task(reminders.loop()) if background and settings.reminders else None
+        yield
+        if task:
+            task.cancel()
+
+    app = FastAPI(title="Swagat AI receptionist", lifespan=lifespan)
     app.state.settings, app.state.biz, app.state.store = settings, biz, store
     app.state.waitlister = waitlister
+    app.state.reminders = reminders
+
+
 
     # --- Twilio request signing ----------------------------------------------------
 
@@ -73,7 +87,16 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         name = store.last_name_for_phone(caller) if caller else None
         language, offer_param = "english", ""
         offer = waitlister.describe_offer(int(request.query_params["offer"])) if request.query_params.get("offer", "").isdigit() else None
-        if offer:
+        reminder_ref = request.query_params.get("reminder", "")
+        reminder = store.get_booking(reminder_ref) if reminder_ref.isdigit() else None
+        if reminder:
+            if form.get("AnsweredBy", "").startswith(("machine", "fax")):
+                reminders.finished(reminder["ref"], "no_answer")
+                return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>',
+                                media_type="text/xml")
+            greeting, language = reminder_greeting(reminder)
+            offer_param = f'\n      <Parameter name="reminder" value="{reminder["ref"]}" />'
+        elif offer:
             if form.get("AnsweredBy", "").startswith(("machine", "fax")):
                 waitlister.offer_finished(offer["id"], "no_answer")
                 return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>',
@@ -122,6 +145,30 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         when = start.strftime("%I:%M %p").lstrip("0").replace(":00", "")
         return (f"Hi {first}, this is Swagat from {biz.name}. You were on our waitlist, and a {entry['service']} "
                 f"slot just opened {day} at {when}. Would you like it?", "english")
+
+    def reminder_greeting(b: dict) -> tuple[str, str]:
+        start = datetime.fromisoformat(b["start"])
+        today = now_local(biz).date()
+        first = b["customer_name"].split()[0]
+        if b.get("language") == "hindi":
+            day = "आज" if start.date() == today else "कल" if start.date() == today + timedelta(days=1) else start.strftime("%d/%m")
+            hour = start.hour % 12 or 12
+            part = "सुबह" if start.hour < 12 else "दोपहर" if start.hour < 16 else "शाम"
+            mins = f" {start.minute}" if start.minute else ""
+            return (f"नमस्ते {first} जी, मैं {biz.name} से Swagat बोल रही हूँ। {day} {part} {hour}{mins} बजे आपका "
+                    f"{b['service']} का appointment है। क्या आप आ रहे हैं?", "hindi")
+        day = "today" if start.date() == today else "tomorrow" if start.date() == today + timedelta(days=1) else start.strftime("on %A")
+        when = start.strftime("%I:%M %p").lstrip("0").replace(":00", "")
+        return (f"Hi {first}, this is Swagat from {biz.name}, with a quick reminder about your {b['service']} "
+                f"{day} at {when}. Are you still coming?", "english")
+
+    @app.post("/reminder-status")
+    async def reminder_status(request: Request) -> Response:
+        form = await verify_twilio(request)
+        ref = request.query_params.get("reminder", "")
+        if ref.isdigit():
+            reminders.finished(ref, "no_answer" if form.get("CallStatus", "") != "completed" else "no_decision")
+        return Response(status_code=204)
 
     @app.post("/offer-status")
     async def offer_status(request: Request) -> Response:
@@ -200,6 +247,11 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                         ctx.offer = waitlister.describe_offer(int(offer_id))
                         if ctx.offer and ctx.offer["entry"].get("language") == "hindi":
                             ctx.language = "hindi"
+                    reminder_ref = str((message.get("customParameters") or {}).get("reminder", ""))
+                    if reminder_ref.isdigit():
+                        ctx.reminder = store.get_booking(reminder_ref)
+                        if ctx.reminder and ctx.reminder.get("language") == "hindi":
+                            ctx.language = "hindi"
                     agent = Agent(ctx, generate, settings.gemini_model)
                     store.start_call(ctx.call_sid, caller)
                     if ctx.call_sid in greetings:
@@ -231,6 +283,8 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             if ctx:
                 if ctx.offer:
                     waitlister.offer_finished(ctx.offer["id"], "no_decision")
+                if ctx.reminder:
+                    reminders.finished(ctx.reminder["ref"], "no_decision")
                 store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome or "completed")
                 log.info("Call %s ended (%s)", ctx.call_sid, ctx.outcome or "completed")
 
@@ -302,6 +356,14 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         notifier.booking_changed("cancelled by owner", b)
         waitlister.slot_freed(datetime.fromisoformat(b["start"]), b["minutes"])
         return JSONResponse({"cancelled": ref})
+
+    @app.post("/api/bookings/{ref}/remind")
+    async def owner_remind(ref: str, request: Request) -> JSONResponse:
+        """The owner presses "Remind now" (also handy for demos)."""
+        check_token(request)
+        if not reminders.remind(ref, force=True):
+            raise HTTPException(status_code=404, detail="no active booking with that reference")
+        return JSONResponse({"reminding": ref})
 
     @app.get("/", response_class=HTMLResponse)
     @app.get("/dashboard", response_class=HTMLResponse)

@@ -82,10 +82,11 @@ class Store:
         self._lock = threading.RLock()
         with self._lock:
             self._conn.executescript(SCHEMA)
-            try:  # added after the first release
-                self._conn.execute("ALTER TABLE bookings ADD COLUMN cancelled_at TEXT")
-            except sqlite3.OperationalError:
-                pass
+            for column in ("cancelled_at TEXT", "reminder_status TEXT", "reminder_at TEXT"):  # added after the first release
+                try:
+                    self._conn.execute(f"ALTER TABLE bookings ADD COLUMN {column}")
+                except sqlite3.OperationalError:
+                    pass
 
     @contextmanager
     def _tx(self):
@@ -156,6 +157,21 @@ class Store:
             cur = conn.execute("UPDATE bookings SET status='cancelled', cancelled_at=? WHERE ref=? AND status='booked'",
                                (self._now(), ref))
             return cur.rowcount == 1
+
+    def set_reminder(self, ref: str, status: str, *, only_if: tuple[str | None, ...] | None = None) -> bool:
+        """Record the reminder state of a booking. With only_if, change it only from one of those states."""
+        with self._tx() as conn:
+            row = conn.execute("SELECT reminder_status FROM bookings WHERE ref=?", (ref,)).fetchone()
+            if not row or (only_if is not None and row["reminder_status"] not in only_if):
+                return False
+            conn.execute("UPDATE bookings SET reminder_status=?, reminder_at=? WHERE ref=?", (status, self._now(), ref))
+            return True
+
+    def due_reminders(self, day: str) -> list[dict]:
+        """Active bookings on `day` that have not been reminded yet."""
+        return self._query(
+            "SELECT * FROM bookings WHERE status='booked' AND reminder_status IS NULL AND substr(start, 1, 10)=? ORDER BY start",
+            (day,))
 
     def all_bookings(self, since: datetime) -> list[dict]:
         return self._query(

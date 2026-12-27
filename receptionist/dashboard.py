@@ -73,7 +73,8 @@ PAGE = r"""<!DOCTYPE html>
   .appt .act { margin-left:auto; flex:none; }
   .appt.compact { padding:2px 8px; align-items:center; }
   .appt.compact .txt { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
-  .appt.compact .act { padding:1px 8px; }
+  .appt.compact .act .btn { padding:1px 8px; }
+  .appt .act { display:flex; gap:6px; }
   .badge { display:inline-block; font-size:11px; font-weight:600; padding:1px 8px; border-radius:99px; background:#f1efe9; color:var(--ink2); }
   .badge.ok { background:var(--ok-soft); color:var(--ok); } .badge.warn { background:var(--warn-soft); color:var(--warn); }
   .badge.hi { background:var(--accent-soft); color:var(--accent); }
@@ -210,7 +211,6 @@ function schedule(d, rescuedRefs) {
     let l = lanes.findIndex(end => end <= it.s); if (l === -1) { l = lanes.length; lanes.push(0); }
     lanes[l] = it.s + it.minutes; it.lane = l;
   });
-  const nLanes = Math.max(d.capacity, lanes.length) + (hasCancelled ? 1 : 0);
   let html = items.length ? "" : '<div class="empty" style="padding:4px 0 10px">No bookings this day yet.</div>';
   html += `<div class="sched" style="height:${(endMin - startMin) * PX + 10}px">`;
   for (let m = Math.ceil(startMin / 60) * 60; m <= endMin; m += 60) {
@@ -221,12 +221,19 @@ function schedule(d, rescuedRefs) {
   if (selected === today && nowMin > startMin && nowMin < endMin) html += `<div class="nowline" style="top:${(nowMin - startMin) * PX}px"></div>`;
   items.forEach(it => {
     const cls = it.status !== "booked" ? "cancelled" : rescuedRefs.has(it.ref) ? "rescued" : "booked";
-    const w = 100 / nLanes, h = Math.max(it.minutes * PX - 4, 22), compact = h < 52;
-    const tag = cls === "rescued" ? ' <span class="badge ok">refilled from waitlist</span>' : cls === "cancelled" ? ' <span class="badge">cancelled</span>' : "";
+    // active chairs share most of the width; the cancelled "ghost" lane stays narrow
+    const active = Math.max(d.capacity, lanes.length), ghostW = hasCancelled ? 26 : 0, laneW = (100 - ghostW) / active;
+    const left = it.lane >= active ? 100 - ghostW : it.lane * laneW, w = it.lane >= active ? ghostW : laneW;
+    const h = Math.max(it.minutes * PX - 4, 22), compact = h < 52;
+    const rem = {calling:'<span class="badge warn">📞 reminding…</span>', confirmed:'<span class="badge ok">✓ confirmed</span>',
+                 no_answer:'<span class="badge">SMS reminder sent</span>', no_decision:'<span class="badge">reminded</span>'}[it.reminder_status] || "";
+    const tag = (cls === "rescued" ? ' <span class="badge ok">refilled from waitlist</span>' : cls === "cancelled" ? ' <span class="badge">cancelled</span>' : "")
+      + (cls !== "cancelled" && rem ? " " + rem : "");
     const meta = `${time(it.start)} · ${esc(it.service)} · ${rupees(d.prices[it.service])} · #${esc(it.ref)}`;
-    html += `<div class="appt ${cls} ${compact ? "compact" : ""} ${fresh("b" + it.ref + it.status)}" style="top:${(it.s - startMin) * PX + 2}px;height:${h}px;left:calc(${it.lane * w}% + 4px);width:calc(${w}% - 8px)">
+    html += `<div class="appt ${cls} ${compact ? "compact" : ""} ${fresh("b" + it.ref + it.status)}" style="top:${(it.s - startMin) * PX + 2}px;height:${h}px;left:calc(${left}% + 4px);width:calc(${w}% - 8px)">
       <div class="txt"><b>${esc(it.customer_name)}</b> ${langBadge(it.language)}${tag}${compact ? ` <span class="meta">${meta}</span>` : `<div class="meta">${meta}</div>`}</div>
-      ${it.status === "booked" ? `<button class="btn ghost act" data-cancel="${esc(it.ref)}">Cancel</button>` : ""}</div>`;
+      ${it.status === "booked" ? `<span class="act"><button class="btn ghost" data-remind="${esc(it.ref)}" title="Swagat calls the customer now to confirm">Remind</button>
+        <button class="btn ghost" data-cancel="${esc(it.ref)}">Cancel</button></span>` : ""}</div>`;
   });
   q("schedule").innerHTML = html + "</div>";
 }
@@ -273,6 +280,10 @@ function activity(d) {
   const today = d.now.slice(0, 10), ev = [];
   d.bookings.forEach(b => {
     ev.push({at: b.created_at, ico: "📅", cls: "ok", text: `<b>${esc(b.customer_name)}</b> booked ${esc(b.service)}, ${dayLabel(b.start, today)} ${time(b.start)}`});
+    if (b.reminder_at && b.reminder_status) ev.push({at: b.reminder_at, ico: b.reminder_status === "confirmed" ? "✓" : "🔔", cls: b.reminder_status === "confirmed" ? "ok" : "call",
+      text: {calling: `Swagat is calling <b>${esc(b.customer_name)}</b> with a reminder`, confirmed: `<b>${esc(b.customer_name)}</b> confirmed for ${time(b.start)}`,
+             no_answer: `<b>${esc(b.customer_name)}</b> didn't answer, so Swagat sent an SMS reminder`, cancelled: `<b>${esc(b.customer_name)}</b> cancelled on the reminder call`,
+             rescheduled: `<b>${esc(b.customer_name)}</b> moved their booking on the reminder call`, no_decision: `Reminder call to <b>${esc(b.customer_name)}</b> ended`}[b.reminder_status] || ""});
     if (b.cancelled_at) ev.push({at: b.cancelled_at, ico: "✖", cls: "", text: `<b>${esc(b.customer_name)}</b> cancelled the ${time(b.start)} ${esc(b.service)}`});
   });
   d.offers.forEach(o => ev.push({at: o.created_at, ico: "📞", cls: "call", text: `Swagat called <b>${esc(o.customer_name)}</b> about the freed ${time(o.slot_start)} slot`}));
@@ -305,9 +316,15 @@ async function refresh() {
 }
 
 document.addEventListener("click", async (e) => {
-  const t = e.target.closest("[data-day],[data-cancel]");
+  const t = e.target.closest("[data-day],[data-cancel],[data-remind]");
   if (!t) return;
   if (t.dataset.day) { selected = t.dataset.day; if (state) schedule(state, kpis(state)); return; }
+  if (t.dataset.remind) {
+    if (!confirm("Swagat will call this customer now to confirm booking #" + t.dataset.remind + ".")) return;
+    t.disabled = true;
+    await fetch(`/api/bookings/${encodeURIComponent(t.dataset.remind)}/remind?token=` + encodeURIComponent(token), {method: "POST"});
+    refresh(); return;
+  }
   const ref = t.dataset.cancel;
   if (!confirm("Cancel booking #" + ref + "?\n\nSwagat will phone the waitlist to fill the slot.")) return;
   t.disabled = true;

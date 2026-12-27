@@ -109,6 +109,9 @@ class Settings:
     owner_phone: str = field(default_factory=lambda: os.getenv("OWNER_PHONE", ""))
     send_sms: bool = field(default_factory=lambda: _flag("SEND_SMS", True))
 
+    reminders: bool = field(default_factory=lambda: _flag("REMINDERS", True))
+    reminder_hour: int = field(default_factory=lambda: int(os.getenv("REMINDER_HOUR", "18")))
+
     db_path: str = field(default_factory=lambda: os.getenv("DB_PATH", "swagat.db"))
     dashboard_token: str = field(default_factory=lambda: os.getenv("DASHBOARD_TOKEN", ""))
 

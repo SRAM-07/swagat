@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+from datetime import datetime
 from typing import Any, Awaitable, Callable
 
 from google.genai import types
@@ -48,6 +49,17 @@ A {e['service']} slot just opened at {start:%I:%M %p} on {start:%A, %d %B} becau
 - If they do not want it, call decline_offer (keep_on_waitlist false only if they ask not to be called again), thank them and say goodbye.
 - If they ask for a different time, use check_availability and book_appointment as usual.
 - Keep it short: they did not call you. Then call end_call.
+"""
+
+    if ctx.reminder:
+        b = ctx.reminder
+        start = datetime.fromisoformat(b["start"])
+        offer_section = f"""
+THIS IS AN OUTBOUND REMINDER CALL YOU PLACED to {b['customer_name']} about their {b['service']} on {start:%A, %d %B at %I:%M %p} (booking reference {b['ref']}).
+Your greeting already reminded them and asked if they are still coming.
+- If yes, call confirm_booking, thank them and say goodbye.
+- If they cannot come, offer to move it (check_availability, then reschedule_appointment with reference {b['ref']}) or cancel it (cancel_appointment with reference {b['ref']}).
+- Keep it short and friendly, then call end_call.
 """
 
     return f"""You are Swagat, the phone receptionist for {biz.name}, a {biz.type} at {biz.address} ({biz.landmark}).

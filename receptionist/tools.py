@@ -29,6 +29,7 @@ class CallContext:
     notifier: Notifier
     waitlister: object | None = None    # receptionist.waitlist.Waitlister
     offer: dict | None = None           # set on outbound waitlist calls (see Waitlister.describe_offer)
+    reminder: dict | None = None        # the booking, on outbound reminder calls
     language: str = "english"           # english | hindi
     # Actions for the WebSocket loop to carry out after the reply is spoken.
     pending: list[dict] = field(default_factory=list)
@@ -180,6 +181,8 @@ def cancel_appointment(ctx: CallContext, reference: str) -> dict:
                 "bookings_for_this_number": [_public(x, now.date()) for x in ctx.store.upcoming_for_phone(ctx.caller, now)]}
     ctx.store.cancel_booking(b["ref"])
     ctx.outcome = "cancelled"
+    if ctx.reminder and ctx.reminder["ref"] == b["ref"]:
+        ctx.store.set_reminder(b["ref"], "cancelled")
     if ctx.waitlister:
         ctx.waitlister.slot_freed(datetime.fromisoformat(b["start"]), b["minutes"])
     ctx.notifier.sms(ctx.caller, f"{ctx.biz.name}: your {b['service']} booking (ref {b['ref']}) is cancelled.")
@@ -201,6 +204,9 @@ def reschedule_appointment(ctx: CallContext, reference: str, new_date: str, new_
             conn.execute("UPDATE bookings SET status='booked' WHERE ref=?", (old["ref"],))
         return {"rescheduled": False, "reason": result.get("reason") or result.get("error")}
     ctx.outcome = "rescheduled"
+    if ctx.reminder and ctx.reminder["ref"] == old["ref"]:
+        ctx.store.set_reminder(old["ref"], "rescheduled")
+        ctx.store.set_reminder(result["reference"], "confirmed")
     ctx.notifier.booking_changed("cancelled (moved)", old)
     if ctx.waitlister:
         ctx.waitlister.slot_freed(datetime.fromisoformat(old["start"]), old["minutes"])
@@ -276,6 +282,14 @@ def decline_offer(ctx: CallContext, keep_on_waitlist: bool = True) -> dict:
     return {"declined": True, "still_on_waitlist": keep_on_waitlist}
 
 
+def confirm_booking(ctx: CallContext) -> dict:
+    if not ctx.reminder:
+        return {"error": "this is not a reminder call"}
+    ctx.store.set_reminder(ctx.reminder["ref"], "confirmed")
+    ctx.outcome = "confirmed"
+    return {"confirmed": True, **_public(ctx.reminder, now_local(ctx.biz).date())}
+
+
 def take_message(ctx: CallContext, caller_name: str, message: str, urgent: bool = False) -> dict:
     m = ctx.store.add_message(caller_name=caller_name.strip(), phone=ctx.caller, message=message.strip(),
                               urgent=urgent, call_sid=ctx.call_sid)
@@ -310,7 +324,7 @@ def end_call(ctx: CallContext) -> dict:
 TOOLS = {
     f.__name__: f
     for f in (check_availability, book_appointment, find_my_bookings, cancel_appointment,
-              reschedule_appointment, join_waitlist, accept_offer, decline_offer, take_message,
+              reschedule_appointment, join_waitlist, accept_offer, decline_offer, confirm_booking, take_message,
               transfer_to_human, switch_language, end_call)
 }
 
@@ -395,6 +409,11 @@ DECLARATIONS = [
             "type": "object",
             "properties": {"keep_on_waitlist": {"type": "boolean", "description": "False if they no longer want to be called."}},
         },
+    },
+    {
+        "name": "confirm_booking",
+        "description": "On a reminder call: the customer says they are still coming.",
+        "parameters_json_schema": {"type": "object", "properties": {}},
     },
     {
         "name": "take_message",
