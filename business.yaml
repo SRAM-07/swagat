@@ -8,7 +8,7 @@ landmark: opposite the Indiranagar metro station, first floor above the bakery
 timezone: Asia/Kolkata
 
 # How many customers can be served at the same time (chairs, doctors, bays).
-capacity: 2
+capacity: 1
 # Appointments start on this grid, in minutes.
 slot_minutes: 30
 # How many days ahead callers can book.

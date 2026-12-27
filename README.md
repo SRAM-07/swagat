@@ -11,6 +11,7 @@ Most small shops in India miss calls while they are busy with a customer, and ma
 ## What it does on a call
 
 - **Switches language mid-call.** Start in English, say something in Hindi, and the voice and speech recognition switch to Hindi (Devanagari replies spoken by a Hindi voice). Switch back any time.
+- **Fills cancelled slots by itself.** When a slot is full, callers can join a waitlist. The moment a booking is cancelled, Swagat **phones the waitlisted customers one by one** ("a 6 PM slot just opened, want it?") and books the first one who says yes. Voicemail and missed calls are skipped automatically, and it never rings more than three people for one slot.
 - **Books real slots.** Checks opening hours, service length, how many chairs are free and the booking window. It never offers a time it has not checked, and re-checks the slot at the moment of booking, so two callers cannot get the same chair.
 - **Knows returning callers.** Greets them by name and knows their upcoming bookings.
 - **Cancels and reschedules safely.** Callers can only change bookings made from their own number. A failed reschedule keeps the original booking.
@@ -27,8 +28,9 @@ Caller ──► Twilio number ──► POST /twiml ──► <ConversationRela
                                                     ▼
                                            FastAPI server (this repo)
                                            ├─ Gemini: conversation + tool calls
-                                           ├─ Tools: availability, book, cancel, reschedule,
+                                           ├─ Tools: availability, book, cancel, reschedule, waitlist,
                                            │         message, transfer, switch language, hang up
+                                           ├─ Waitlist auto-fill: outbound offer calls on cancellation
                                            ├─ SQLite: bookings, messages, call logs
                                            ├─ Twilio SMS: confirmations and owner alerts
                                            └─ Optional Google Sheets mirror
@@ -38,6 +40,7 @@ Caller ──► Twilio number ──► POST /twiml ──► <ConversationRela
 - `receptionist/agent.py`: system prompt and the Gemini tool-calling loop.
 - `receptionist/tools.py`: the actions, with all checks done in code, not left to the model.
 - `receptionist/scheduling.py`: hours, capacity and free-slot logic.
+- `receptionist/waitlist.py`: outbound offer calls that refill cancelled slots.
 - `business.yaml`: everything about the business. Edit it to use Swagat for any shop.
 
 ## Run it
