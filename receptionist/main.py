@@ -29,7 +29,7 @@ LANGS = {"english": "en-IN", "hindi": "hi-IN"}
 def create_app(settings: Settings | None = None, generate=None, business_file=None) -> FastAPI:
     settings = settings or Settings()
     biz = load_business(business_file)
-    store = Store(settings.db_path)
+    store = Store(settings.db_path, tz=biz.tz)
     notifier = Notifier(settings)
 
     if generate is None:

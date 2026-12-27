@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS calls (
 
 
 class Store:
-    def __init__(self, path: str = "swagat.db"):
+    def __init__(self, path: str = "swagat.db", tz=None):
+        self._tz = tz  # timestamps are stored as local time of the business
         self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         self._conn.row_factory = sqlite3.Row
         self._lock = threading.RLock()
@@ -66,6 +67,9 @@ class Store:
             except Exception:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def _now(self) -> str:
+        return datetime.now(self._tz).replace(tzinfo=None).isoformat(timespec="seconds")
 
     def _query(self, sql: str, args: tuple = ()) -> list[dict]:
         with self._lock:
@@ -92,7 +96,7 @@ class Store:
                 ref = f"{random.randint(1000, 9999)}"
                 if not conn.execute("SELECT 1 FROM bookings WHERE ref=?", (ref,)).fetchone():
                     break
-            now = datetime.now().isoformat(timespec="seconds")
+            now = self._now()
             conn.execute(
                 "INSERT INTO bookings (ref, customer_name, phone, service, start, minutes, language, call_sid, created_at)"
                 " VALUES (?,?,?,?,?,?,?,?,?)",
@@ -131,7 +135,7 @@ class Store:
 
     def add_message(self, *, caller_name: str, phone: str, message: str, urgent: bool, call_sid: str | None) -> dict:
         with self._tx() as conn:
-            now = datetime.now().isoformat(timespec="seconds")
+            now = self._now()
             cur = conn.execute(
                 "INSERT INTO messages (caller_name, phone, message, urgent, call_sid, created_at) VALUES (?,?,?,?,?,?)",
                 (caller_name, phone, message, int(urgent), call_sid, now),
@@ -147,7 +151,7 @@ class Store:
         with self._tx() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO calls (call_sid, phone, started_at) VALUES (?,?,?)",
-                (call_sid, phone, datetime.now().isoformat(timespec="seconds")),
+                (call_sid, phone, self._now()),
             )
 
     def append_turn(self, call_sid: str, role: str, text: str) -> None:
@@ -156,14 +160,14 @@ class Store:
             if not row:
                 return
             turns = json.loads(row["transcript"])
-            turns.append({"role": role, "text": text, "at": datetime.now().isoformat(timespec="seconds")})
+            turns.append({"role": role, "text": text, "at": self._now()})
             conn.execute("UPDATE calls SET transcript=? WHERE call_sid=?", (json.dumps(turns, ensure_ascii=False), call_sid))
 
     def end_call(self, call_sid: str, *, language: str | None, outcome: str | None) -> None:
         with self._tx() as conn:
             conn.execute(
                 "UPDATE calls SET ended_at=?, language=COALESCE(?, language), outcome=COALESCE(?, outcome) WHERE call_sid=?",
-                (datetime.now().isoformat(timespec="seconds"), language, outcome, call_sid),
+                (self._now(), language, outcome, call_sid),
             )
 
     def set_outcome(self, call_sid: str, outcome: str) -> None:
