@@ -29,11 +29,21 @@ PAGE = r"""<!DOCTYPE html>
   .turn { margin:6px 0 0 4px; }
   .turn b { display:inline-block; width:58px; color:var(--muted); font-weight:600; }
   .empty { color:var(--muted); }
+  .callme { margin-left:auto; display:flex; gap:8px; align-items:center; }
+  .callme input { font:inherit; padding:7px 10px; border:1px solid var(--line); border-radius:8px; width:170px; }
+  .callme button { font:inherit; padding:7px 14px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; }
+  .callme button:disabled { opacity:.6; cursor:default; }
+  #callmsg { font-size:13px; color:var(--muted); max-width:320px; }
   @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
 </style>
 </head>
 <body>
-<header><h1>{{BUSINESS}}</h1><span class="live" id="status">● live</span></header>
+<header><h1>{{BUSINESS}}</h1><span class="live" id="status">● live</span>
+  <form id="callme" class="callme">
+    <input id="callto" type="tel" value="{{OWNER_PHONE}}" placeholder="+919876543210" aria-label="Phone number to call">
+    <button type="submit">📞 Call me</button><span id="callmsg"></span>
+  </form>
+</header>
 <main>
   <div style="display:grid; gap:20px">
     <section><h2>Bookings</h2><div id="bookings" class="empty">No bookings yet.</div></section>
@@ -78,6 +88,20 @@ async function refresh() {
     document.getElementById("status").textContent = "○ reconnecting…";
   }
 }
+document.getElementById("callme").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const btn = e.target.querySelector("button"), msg = document.getElementById("callmsg");
+  btn.disabled = true; msg.textContent = "Calling…";
+  try {
+    const r = await fetch("/api/call-me?token=" + encodeURIComponent(token), {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({to: document.getElementById("callto").value.trim()})
+    });
+    const d = await r.json();
+    msg.textContent = r.ok ? "Your phone will ring in a few seconds." : (d.detail || "Could not place the call.");
+  } catch (err) { msg.textContent = "Could not reach the server."; }
+  setTimeout(() => { btn.disabled = false; }, 8000);
+});
 refresh(); setInterval(refresh, 3000);
 </script>
 </body>

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 from datetime import timedelta
 from html import escape
 from xml.sax.saxutils import quoteattr
@@ -62,7 +63,9 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
     @app.post("/twiml")
     async def twiml(request: Request) -> Response:
         form = await verify_twilio(request)
-        caller = form.get("From", "")
+        # For calls we place ourselves ("call me"), the customer is the number we dialled.
+        outbound = form.get("Direction", "").startswith("outbound")
+        caller = form.get("To", "") if outbound else form.get("From", "")
         name = store.last_name_for_phone(caller) if caller else None
         if name:
             greeting = f"Namaste {name.split()[0]}, welcome back to {biz.name}! How can I help you today?"
@@ -143,7 +146,8 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                 message = json.loads(await ws.receive_text())
                 kind = message.get("type")
                 if kind == "setup":
-                    caller = message.get("from", "")
+                    outbound = str(message.get("direction", "")).startswith("outbound")
+                    caller = message.get("to", "") if outbound else message.get("from", "")
                     ctx = CallContext(call_sid=message["callSid"], caller=caller, biz=biz, settings=settings,
                                       store=store, notifier=notifier)
                     agent = Agent(ctx, generate, settings.gemini_model)
@@ -176,6 +180,34 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                 store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome or "completed")
                 log.info("Call %s ended (%s)", ctx.call_sid, ctx.outcome or "completed")
 
+    # --- "Call me": Swagat rings a phone and starts the same conversation ----------------
+
+    @app.post("/api/call-me")
+    async def call_me(request: Request) -> JSONResponse:
+        check_token(request)
+        if not settings.dashboard_token:
+            raise HTTPException(status_code=403, detail="set DASHBOARD_TOKEN to use call-me")
+        data = await request.json() if request.headers.get("content-type", "").startswith("application/json") else {}
+        to = str(data.get("to") or settings.owner_phone).replace(" ", "")
+        if not re.fullmatch(r"\+[1-9]\d{7,14}", to):
+            raise HTTPException(status_code=400, detail="phone number must look like +919876543210")
+        if not (settings.twilio_account_sid and settings.twilio_auth_token and settings.twilio_phone_number):
+            raise HTTPException(status_code=503, detail="Twilio is not configured")
+        from twilio.rest import Client
+
+        def place_call():
+            client = Client(settings.twilio_account_sid, settings.twilio_auth_token)
+            return client.calls.create(to=to, from_=settings.twilio_phone_number,
+                                       url=f"https://{settings.public_host}/twiml", time_limit=600)
+
+        try:
+            call = await asyncio.to_thread(place_call)
+        except Exception as e:  # noqa: BLE001 - show Twilio's reason to the owner
+            log.exception("call-me to %s failed", to)
+            raise HTTPException(status_code=502, detail=f"Twilio refused the call: {getattr(e, 'msg', str(e))}")
+        log.info("call-me: calling %s (%s)", to, call.sid)
+        return JSONResponse({"calling": to, "sid": call.sid})
+
     # --- Owner dashboard ---------------------------------------------------------------
 
     def check_token(request: Request) -> None:
@@ -199,7 +231,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         check_token(request)
         from .dashboard import PAGE
 
-        return HTMLResponse(PAGE.replace("{{BUSINESS}}", escape(biz.name)))
+        return HTMLResponse(PAGE.replace("{{BUSINESS}}", escape(biz.name)).replace("{{OWNER_PHONE}}", escape(settings.owner_phone)))
 
     @app.get("/health")
     async def health() -> dict:
