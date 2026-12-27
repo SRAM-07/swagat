@@ -1,0 +1,85 @@
+"""The owner's live dashboard: bookings, messages and call transcripts, refreshed every few seconds."""
+
+PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{BUSINESS}} · Swagat dashboard</title>
+<style>
+  :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1d1f; --muted:#6e6e73; --line:#e6e4df; --accent:#0f766e; --warn:#b45309; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:20px 28px; display:flex; align-items:baseline; gap:12px; border-bottom:1px solid var(--line); background:var(--card); }
+  header h1 { margin:0; font-size:20px; }
+  header .live { color:var(--accent); font-size:13px; }
+  main { display:grid; grid-template-columns: 1.3fr 1fr; gap:20px; padding:24px 28px; max-width:1280px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 18px; }
+  h2 { margin:0 0 12px; font-size:15px; letter-spacing:.02em; text-transform:uppercase; color:var(--muted); }
+  table { width:100%; border-collapse:collapse; }
+  td, th { text-align:left; padding:8px 6px; border-top:1px solid var(--line); vertical-align:top; }
+  th { font-weight:600; color:var(--muted); font-size:13px; border-top:none; }
+  .cancelled td { color:var(--muted); text-decoration:line-through; }
+  .new { animation: flash 2.5s ease-out; }
+  @keyframes flash { from { background:#ccfbf1; } to { background:transparent; } }
+  .tag { display:inline-block; font-size:12px; padding:1px 8px; border-radius:99px; background:#eef2f1; color:var(--accent); }
+  .tag.urgent { background:#fef3c7; color:var(--warn); }
+  .call { border-top:1px solid var(--line); padding:10px 0; }
+  .call summary { cursor:pointer; }
+  .turn { margin:6px 0 0 4px; }
+  .turn b { display:inline-block; width:58px; color:var(--muted); font-weight:600; }
+  .empty { color:var(--muted); }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header><h1>{{BUSINESS}}</h1><span class="live" id="status">● live</span></header>
+<main>
+  <div style="display:grid; gap:20px">
+    <section><h2>Bookings</h2><div id="bookings" class="empty">No bookings yet.</div></section>
+    <section><h2>Messages for you</h2><div id="messages" class="empty">No messages yet.</div></section>
+  </div>
+  <section><h2>Recent calls</h2><div id="calls" class="empty">No calls yet.</div></section>
+</main>
+<script>
+const token = new URLSearchParams(location.search).get("token") || "";
+const seen = new Set(); let first = true;
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const when = iso => new Date(iso).toLocaleString("en-IN", {weekday:"short", day:"numeric", month:"short", hour:"numeric", minute:"2-digit"});
+function mark(key) { const fresh = !first && !seen.has(key); seen.add(key); return fresh ? "new" : ""; }
+
+async function refresh() {
+  try {
+    const r = await fetch("/api/state?token=" + encodeURIComponent(token));
+    if (!r.ok) throw new Error(r.status);
+    const d = await r.json();
+    document.getElementById("status").textContent = "● live";
+
+    document.getElementById("bookings").innerHTML = d.bookings.length ? `<table>
+      <tr><th>When</th><th>Name</th><th>Service</th><th>Ref</th><th>Lang</th></tr>
+      ${d.bookings.map(b => `<tr class="${b.status === "cancelled" ? "cancelled" : ""} ${mark("b" + b.ref + b.status)}">
+        <td>${when(b.start)}</td><td>${esc(b.customer_name)}<br><small>${esc(b.phone)}</small></td>
+        <td>${esc(b.service)}</td><td>${esc(b.ref)}</td><td><span class="tag">${esc(b.language || "")}</span></td></tr>`).join("")}
+    </table>` : "No bookings yet.";
+
+    document.getElementById("messages").innerHTML = d.messages.length ? `<table>
+      ${d.messages.map(m => `<tr class="${mark("m" + m.id)}"><td>${when(m.created_at)}</td>
+        <td><b>${esc(m.caller_name)}</b> <small>${esc(m.phone)}</small> ${m.urgent ? '<span class="tag urgent">urgent</span>' : ""}<br>${esc(m.message)}</td></tr>`).join("")}
+    </table>` : "No messages yet.";
+
+    document.getElementById("calls").innerHTML = d.calls.length ? d.calls.map((c, i) => `
+      <details class="call ${mark("c" + c.call_sid)}" ${i === 0 ? "open" : ""}>
+        <summary>${when(c.started_at)} · ${esc(c.phone)} · ${c.ended_at ? esc(c.outcome || "completed") : '<span class="tag">on call</span>'}
+          ${c.language ? `<span class="tag">${esc(c.language)}</span>` : ""}</summary>
+        ${c.transcript.map(t => `<div class="turn"><b>${t.role === "caller" ? "Caller" : "Swagat"}</b>${esc(t.text)}</div>`).join("")}
+      </details>`).join("") : "No calls yet.";
+    first = false;
+  } catch (e) {
+    document.getElementById("status").textContent = "○ reconnecting…";
+  }
+}
+refresh(); setInterval(refresh, 3000);
+</script>
+</body>
+</html>
+"""

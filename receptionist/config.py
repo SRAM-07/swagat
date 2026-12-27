@@ -1,0 +1,127 @@
+"""Settings from environment variables and the business profile from business.yaml."""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from datetime import time
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import yaml
+from dotenv import load_dotenv
+
+load_dotenv()
+
+DAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
+
+@dataclass
+class Service:
+    name: str
+    minutes: int
+    price: int
+
+
+@dataclass
+class Business:
+    name: str
+    type: str
+    address: str
+    landmark: str
+    tz: ZoneInfo
+    capacity: int
+    slot_minutes: int
+    booking_window_days: int
+    hours: dict[str, tuple[time, time] | None]
+    services: list[Service]
+    faqs: list[dict[str, str]]
+    owner_name: str = "the owner"
+
+    def find_service(self, name: str) -> Service | None:
+        wanted = name.strip().lower()
+        for s in self.services:
+            if s.name.lower() == wanted:
+                return s
+        # Loose match, so "haircut for men" or "colour" still work.
+        words = set(wanted.replace("(", " ").replace(")", " ").split())
+        best, best_score = None, 0
+        for s in self.services:
+            score = len(words & set(s.name.lower().replace("(", " ").replace(")", " ").split()))
+            if score > best_score:
+                best, best_score = s, score
+        return best
+
+
+def _parse_hours(raw: dict) -> dict[str, tuple[time, time] | None]:
+    hours: dict[str, tuple[time, time] | None] = {}
+    for day in DAYS:
+        value = (raw or {}).get(day)
+        if not value or str(value).lower() == "closed":
+            hours[day] = None
+            continue
+        start, end = str(value).split("-")
+        hours[day] = (time.fromisoformat(start.strip()), time.fromisoformat(end.strip()))
+    return hours
+
+
+def load_business(path: str | Path | None = None) -> Business:
+    path = Path(path or os.getenv("BUSINESS_FILE", Path(__file__).parent.parent / "business.yaml"))
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return Business(
+        name=data["name"],
+        type=data.get("type", "business"),
+        address=data.get("address", ""),
+        landmark=data.get("landmark", ""),
+        tz=ZoneInfo(data.get("timezone", "Asia/Kolkata")),
+        capacity=int(data.get("capacity", 1)),
+        slot_minutes=int(data.get("slot_minutes", 30)),
+        booking_window_days=int(data.get("booking_window_days", 14)),
+        hours=_parse_hours(data.get("hours", {})),
+        services=[Service(s["name"], int(s["minutes"]), int(s.get("price", 0))) for s in data.get("services", [])],
+        faqs=data.get("faqs", []),
+        owner_name=data.get("owner_name", "the owner"),
+    )
+
+
+def _flag(name: str, default: bool) -> bool:
+    value = os.getenv(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
+@dataclass
+class Settings:
+    # Public host name of this server, without https://, e.g. abc.ngrok-free.app
+    public_host: str = field(default_factory=lambda: os.getenv("PUBLIC_HOST") or os.getenv("RENDER_EXTERNAL_HOSTNAME")
+                             or os.getenv("NGROK_URL", ""))
+    port: int = field(default_factory=lambda: int(os.getenv("PORT", "8080")))
+
+    google_api_key: str = field(default_factory=lambda: os.getenv("GOOGLE_API_KEY", ""))
+    gemini_model: str = field(default_factory=lambda: os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite"))
+
+    twilio_account_sid: str = field(default_factory=lambda: os.getenv("TWILIO_ACCOUNT_SID", ""))
+    twilio_auth_token: str = field(default_factory=lambda: os.getenv("TWILIO_AUTH_TOKEN", ""))
+    twilio_phone_number: str = field(default_factory=lambda: os.getenv("TWILIO_PHONE_NUMBER", ""))
+    validate_signature: bool = field(default_factory=lambda: _flag("VALIDATE_TWILIO_SIGNATURE", True))
+
+    owner_phone: str = field(default_factory=lambda: os.getenv("OWNER_PHONE", ""))
+    send_sms: bool = field(default_factory=lambda: _flag("SEND_SMS", True))
+
+    db_path: str = field(default_factory=lambda: os.getenv("DB_PATH", "swagat.db"))
+    dashboard_token: str = field(default_factory=lambda: os.getenv("DASHBOARD_TOKEN", ""))
+
+    # Optional Google Sheets mirror of bookings and messages.
+    google_sheet_id: str = field(default_factory=lambda: os.getenv("GOOGLE_SHEET_ID", ""))
+    google_service_account_file: str = field(default_factory=lambda: os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", ""))
+
+    # Voices. Google voices sound natural for Indian English and Hindi.
+    english_voice: str = field(default_factory=lambda: os.getenv("ENGLISH_VOICE", "en-IN-Neural2-A"))
+    hindi_voice: str = field(default_factory=lambda: os.getenv("HINDI_VOICE", "hi-IN-Neural2-A"))
+    tts_provider: str = field(default_factory=lambda: os.getenv("TTS_PROVIDER", "Google"))
+    transcription_provider: str = field(default_factory=lambda: os.getenv("TRANSCRIPTION_PROVIDER", "Google"))
+
+    @property
+    def ws_url(self) -> str:
+        return f"wss://{self.public_host}/ws"

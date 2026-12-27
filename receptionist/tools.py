@@ -1,0 +1,346 @@
+"""The actions the receptionist can take during a call, and their declarations for Gemini.
+
+Every tool returns a small dict that Gemini turns into a spoken reply. Tools never trust the model
+for anything that matters: slots are re-checked on booking, and callers can only change bookings
+made from their own phone number.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta
+
+from .config import Business, Settings
+from .notify import Notifier
+from .scheduling import check_slot, free_slots, is_free, next_open_days, now_local, opening_window
+from .store import Store
+
+log = logging.getLogger("swagat.tools")
+
+
+@dataclass
+class CallContext:
+    call_sid: str
+    caller: str
+    biz: Business
+    settings: Settings
+    store: Store
+    notifier: Notifier
+    language: str = "english"           # english | hindi
+    # Actions for the WebSocket loop to carry out after the reply is spoken.
+    pending: list[dict] = field(default_factory=list)
+    outcome: str | None = None
+
+
+# --- helpers ----------------------------------------------------------------
+
+def _parse_date(value: str, today: date) -> date:
+    v = value.strip().lower()
+    if v in {"today", "aaj"}:
+        return today
+    if v in {"tomorrow", "kal"}:
+        return today + timedelta(days=1)
+    return date.fromisoformat(v)
+
+
+def _parse_time(value: str) -> time:
+    v = value.strip().upper().replace(".", ":")
+    for fmt in ("%H:%M", "%I:%M %p", "%I %p", "%I:%M%p", "%I%p"):
+        try:
+            return datetime.strptime(v, fmt).time()
+        except ValueError:
+            continue
+    raise ValueError(f"could not read the time {value!r}")
+
+
+def _say_time(t: datetime) -> str:
+    return t.strftime("%I:%M %p").lstrip("0").replace(":00", "")
+
+
+def _say_day(d: date, today: date) -> str:
+    if d == today:
+        return "today"
+    if d == today + timedelta(days=1):
+        return "tomorrow"
+    return d.strftime("%A, %d %B").replace(" 0", " ")
+
+
+def _public(b: dict, today: date) -> dict:
+    start = datetime.fromisoformat(b["start"])
+    return {
+        "reference": b["ref"],
+        "name": b["customer_name"],
+        "service": b["service"],
+        "when": f"{_say_day(start.date(), today)} at {_say_time(start)}",
+        "date": start.date().isoformat(),
+        "time": start.strftime("%H:%M"),
+    }
+
+
+def _owns(ctx: CallContext, b: dict | None) -> bool:
+    return bool(b) and b["status"] == "booked" and b["phone"] == ctx.caller
+
+
+# --- tools --------------------------------------------------------------------
+
+def check_availability(ctx: CallContext, service: str, date: str, preferred_time: str | None = None) -> dict:
+    biz = ctx.biz
+    now = now_local(biz)
+    svc = biz.find_service(service)
+    if not svc:
+        return {"error": "unknown service", "services": [s.name for s in biz.services]}
+    try:
+        day = _parse_date(date, now.date())
+    except ValueError:
+        return {"error": "date must be YYYY-MM-DD"}
+
+    if preferred_time:
+        try:
+            start = datetime.combine(day, _parse_time(preferred_time))
+        except ValueError as e:
+            return {"error": str(e)}
+        reason = check_slot(biz, ctx.store, start, svc.minutes, now)
+        if reason is None:
+            return {"service": svc.name, "available": True, "date": day.isoformat(),
+                    "time": start.strftime("%H:%M"), "say": f"{_say_day(day, now.date())} at {_say_time(start)} is free"}
+        nearby = free_slots(biz, ctx.store, day, svc.minutes, now, after=start - timedelta(hours=2), limit=3)
+    else:
+        reason, nearby = None, free_slots(biz, ctx.store, day, svc.minutes, now)
+        if not opening_window(biz, day):
+            reason = f"we are closed on {day:%A}"
+        elif day < now.date():
+            reason = "that date has passed"
+        elif day > now.date() + timedelta(days=biz.booking_window_days):
+            reason = f"we only take bookings up to {biz.booking_window_days} days ahead"
+
+    result: dict = {"service": svc.name, "minutes": svc.minutes, "price_rupees": svc.price, "date": day.isoformat()}
+    if reason:
+        result.update(available=False, reason=reason)
+    if nearby:
+        result["free_times"] = [t.strftime("%H:%M") for t in nearby]
+        result["say"] = ", ".join(_say_time(t) for t in nearby)
+        return result
+    # Nothing that day: offer the next days that have room.
+    alternatives = []
+    for d in next_open_days(biz, day + timedelta(days=1)):
+        slots = free_slots(biz, ctx.store, d, svc.minutes, now, limit=3)
+        if slots:
+            alternatives.append({"date": d.isoformat(), "day": _say_day(d, now.date()),
+                                 "free_times": [t.strftime("%H:%M") for t in slots]})
+    result.update(available=False, reason=result.get("reason") or "no free slots that day",
+                  other_days=alternatives)
+    return result
+
+
+def book_appointment(ctx: CallContext, customer_name: str, service: str, date: str, time: str) -> dict:
+    biz = ctx.biz
+    now = now_local(biz)
+    svc = biz.find_service(service)
+    if not svc:
+        return {"error": "unknown service", "services": [s.name for s in biz.services]}
+    try:
+        start = datetime.combine(_parse_date(date, now.date()), _parse_time(time))
+    except ValueError as e:
+        return {"error": str(e)}
+    reason = check_slot(biz, ctx.store, start, svc.minutes, now)
+    if reason:
+        return {"booked": False, "reason": reason}
+    booking = ctx.store.create_booking(
+        customer_name=customer_name.strip().title(), phone=ctx.caller, service=svc.name, start=start,
+        minutes=svc.minutes, language=ctx.language, call_sid=ctx.call_sid,
+        is_free=lambda: is_free(biz, ctx.store, start, svc.minutes),
+    )
+    if not booking:
+        return {"booked": False, "reason": "someone just took that slot"}
+
+    pub = _public(booking, now.date())
+    ctx.outcome = "booked"
+    when = start.strftime("%a %d %b, %I:%M %p")
+    ctx.notifier.sms(ctx.caller, f"{biz.name}: {svc.name} booked for {booking['customer_name']} on {when}. "
+                                 f"Ref {booking['ref']}. {biz.address}. Reply not monitored; call us to change.")
+    ctx.notifier.sms_owner(f"New booking {booking['ref']}: {booking['customer_name']} ({ctx.caller}), {svc.name}, {when}")
+    ctx.notifier.booking_changed("booked", booking)
+    return {"booked": True, **pub, "price_rupees": svc.price, "sms_sent_to_caller": bool(ctx.caller)}
+
+
+def find_my_bookings(ctx: CallContext) -> dict:
+    now = now_local(ctx.biz)
+    rows = ctx.store.upcoming_for_phone(ctx.caller, now)
+    return {"bookings": [_public(b, now.date()) for b in rows]}
+
+
+def cancel_appointment(ctx: CallContext, reference: str) -> dict:
+    now = now_local(ctx.biz)
+    b = ctx.store.get_booking(reference.strip())
+    if not _owns(ctx, b):
+        return {"cancelled": False, "reason": "no active booking with that reference for this phone number",
+                "bookings_for_this_number": [_public(x, now.date()) for x in ctx.store.upcoming_for_phone(ctx.caller, now)]}
+    ctx.store.cancel_booking(b["ref"])
+    ctx.outcome = "cancelled"
+    ctx.notifier.sms(ctx.caller, f"{ctx.biz.name}: your {b['service']} booking (ref {b['ref']}) is cancelled.")
+    ctx.notifier.sms_owner(f"Cancelled {b['ref']}: {b['customer_name']}, {b['service']}, {b['start']}")
+    ctx.notifier.booking_changed("cancelled", b)
+    return {"cancelled": True, **_public(b, now.date())}
+
+
+def reschedule_appointment(ctx: CallContext, reference: str, new_date: str, new_time: str) -> dict:
+    now = now_local(ctx.biz)
+    old = ctx.store.get_booking(reference.strip())
+    if not _owns(ctx, old):
+        return {"rescheduled": False, "reason": "no active booking with that reference for this phone number"}
+    # Free the old slot first so moving within an overlapping window works, and restore it on failure.
+    ctx.store.cancel_booking(old["ref"])
+    result = book_appointment(ctx, old["customer_name"], old["service"], new_date, new_time)
+    if not result.get("booked"):
+        with ctx.store._tx() as conn:  # put the original booking back
+            conn.execute("UPDATE bookings SET status='booked' WHERE ref=?", (old["ref"],))
+        return {"rescheduled": False, "reason": result.get("reason") or result.get("error")}
+    ctx.outcome = "rescheduled"
+    ctx.notifier.booking_changed("cancelled (moved)", old)
+    return {"rescheduled": True, "old": _public(old, now.date()), "new": {k: v for k, v in result.items() if k != "booked"}}
+
+
+def take_message(ctx: CallContext, caller_name: str, message: str, urgent: bool = False) -> dict:
+    m = ctx.store.add_message(caller_name=caller_name.strip(), phone=ctx.caller, message=message.strip(),
+                              urgent=urgent, call_sid=ctx.call_sid)
+    ctx.outcome = ctx.outcome or "message"
+    flag = "URGENT " if urgent else ""
+    ctx.notifier.sms_owner(f"{flag}Message from {m['caller_name']} ({ctx.caller}): {m['message']}")
+    ctx.notifier.message_taken(m)
+    return {"saved": True, "owner": ctx.biz.owner_name}
+
+
+def transfer_to_human(ctx: CallContext, reason: str) -> dict:
+    if not ctx.settings.owner_phone:
+        return {"transferred": False, "reason": "no one is available to take calls; offer to take a message instead"}
+    ctx.pending.append({"type": "transfer", "reason": reason})
+    ctx.outcome = "transferred"
+    return {"transferred": True, "say_first": f"a short line saying you are connecting them to {ctx.biz.owner_name}"}
+
+
+def switch_language(ctx: CallContext, language: str) -> dict:
+    lang = "hindi" if language.strip().lower().startswith(("hi", "हि")) else "english"
+    if lang != ctx.language:
+        ctx.language = lang
+        ctx.pending.append({"type": "language", "language": lang})
+    return {"language": lang}
+
+
+def end_call(ctx: CallContext) -> dict:
+    ctx.pending.append({"type": "hangup"})
+    return {"ending": True}
+
+
+TOOLS = {
+    f.__name__: f
+    for f in (check_availability, book_appointment, find_my_bookings, cancel_appointment,
+              reschedule_appointment, take_message, transfer_to_human, switch_language, end_call)
+}
+
+_DATE = {"type": "string", "description": "Date as YYYY-MM-DD in the business time zone."}
+_TIME = {"type": "string", "description": "24-hour time as HH:MM, e.g. 17:30."}
+
+DECLARATIONS = [
+    {
+        "name": "check_availability",
+        "description": "Find free appointment times for a service on a date. Use before offering or booking any time.",
+        "parameters_json_schema": {
+            "type": "object",
+            "properties": {
+                "service": {"type": "string", "description": "Service name from the list, e.g. 'Haircut (men)'."},
+                "date": _DATE,
+                "preferred_time": {**_TIME, "description": "Optional time the caller asked for, as HH:MM."},
+            },
+            "required": ["service", "date"],
+        },
+    },
+    {
+        "name": "book_appointment",
+        "description": "Book a confirmed slot. Only call after the caller has agreed to the exact service, day and time and given their name.",
+        "parameters_json_schema": {
+            "type": "object",
+            "properties": {
+                "customer_name": {"type": "string"},
+                "service": {"type": "string"},
+                "date": _DATE,
+                "time": _TIME,
+            },
+            "required": ["customer_name", "service", "date", "time"],
+        },
+    },
+    {
+        "name": "find_my_bookings",
+        "description": "List upcoming bookings made from the caller's phone number.",
+        "parameters_json_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "cancel_appointment",
+        "description": "Cancel one of the caller's bookings after they confirm which one.",
+        "parameters_json_schema": {
+            "type": "object",
+            "properties": {"reference": {"type": "string", "description": "Four digit booking reference."}},
+            "required": ["reference"],
+        },
+    },
+    {
+        "name": "reschedule_appointment",
+        "description": "Move one of the caller's bookings to a new free slot. Check availability first.",
+        "parameters_json_schema": {
+            "type": "object",
+            "properties": {"reference": {"type": "string"}, "new_date": _DATE, "new_time": _TIME},
+            "required": ["reference", "new_date", "new_time"],
+        },
+    },
+    {
+        "name": "take_message",
+        "description": "Leave a message for the owner, for questions you cannot answer, complaints or callbacks.",
+        "parameters_json_schema": {
+            "type": "object",
+            "properties": {
+                "caller_name": {"type": "string"},
+                "message": {"type": "string", "description": "The message in plain English, with any details the owner needs."},
+                "urgent": {"type": "boolean"},
+            },
+            "required": ["caller_name", "message"],
+        },
+    },
+    {
+        "name": "transfer_to_human",
+        "description": "Connect the caller to the owner. Only when they insist on a person or it is a complaint or emergency.",
+        "parameters_json_schema": {
+            "type": "object",
+            "properties": {"reason": {"type": "string"}},
+            "required": ["reason"],
+        },
+    },
+    {
+        "name": "switch_language",
+        "description": "Switch the call's speech language. Call it as soon as the caller speaks or asks for Hindi (or switches back to English).",
+        "parameters_json_schema": {
+            "type": "object",
+            "properties": {"language": {"type": "string", "enum": ["english", "hindi"]}},
+            "required": ["language"],
+        },
+    },
+    {
+        "name": "end_call",
+        "description": "Hang up after you have said goodbye and the caller has nothing else.",
+        "parameters_json_schema": {"type": "object", "properties": {}},
+    },
+]
+
+
+def run_tool(ctx: CallContext, name: str, args: dict) -> dict:
+    fn = TOOLS.get(name)
+    if not fn:
+        return {"error": f"unknown tool {name}"}
+    try:
+        result = fn(ctx, **(args or {}))
+    except TypeError as e:
+        result = {"error": f"bad arguments: {e}"}
+    except Exception as e:  # noqa: BLE001 - a tool bug must not drop the call
+        log.exception("tool %s failed", name)
+        result = {"error": f"internal error: {type(e).__name__}"}
+    log.info("tool %s(%s) -> %s", name, args, result)
+    return result

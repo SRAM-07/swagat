@@ -1,0 +1,208 @@
+"""FastAPI server: Twilio webhooks, the ConversationRelay WebSocket and the owner's dashboard."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import timedelta
+from html import escape
+from xml.sax.saxutils import quoteattr
+
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, Response
+
+from .agent import Agent, gemini_generate
+from .config import Settings, load_business
+from .notify import Notifier
+from .scheduling import now_local
+from .store import Store
+from .tools import CallContext
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("swagat")
+
+LANGS = {"english": "en-IN", "hindi": "hi-IN"}
+
+
+def create_app(settings: Settings | None = None, generate=None, business_file=None) -> FastAPI:
+    settings = settings or Settings()
+    biz = load_business(business_file)
+    store = Store(settings.db_path)
+    notifier = Notifier(settings)
+
+    if generate is None:
+        from google import genai
+
+        if not settings.google_api_key:
+            raise RuntimeError("Set GOOGLE_API_KEY (get one free at https://aistudio.google.com/app/apikey)")
+        generate = gemini_generate(genai.Client(api_key=settings.google_api_key), settings.gemini_model)
+
+    app = FastAPI(title="Swagat AI receptionist")
+    app.state.settings, app.state.biz, app.state.store = settings, biz, store
+
+    # --- Twilio request signing ----------------------------------------------------
+
+    async def verify_twilio(request: Request) -> dict:
+        form = dict(await request.form())
+        if settings.validate_signature and settings.twilio_auth_token:
+            from twilio.request_validator import RequestValidator
+
+            url = f"https://{settings.public_host}{request.url.path}"
+            if request.url.query:
+                url += f"?{request.url.query}"
+            signature = request.headers.get("X-Twilio-Signature", "")
+            if not RequestValidator(settings.twilio_auth_token).validate(url, form, signature):
+                log.warning("Rejected request with a bad Twilio signature on %s", request.url.path)
+                raise HTTPException(status_code=403, detail="bad signature")
+        return form
+
+    # --- Incoming call -----------------------------------------------------------------
+
+    @app.post("/twiml")
+    async def twiml(request: Request) -> Response:
+        form = await verify_twilio(request)
+        caller = form.get("From", "")
+        name = store.last_name_for_phone(caller) if caller else None
+        if name:
+            greeting = f"Namaste {name.split()[0]}, welcome back to {biz.name}! How can I help you today?"
+        else:
+            greeting = (f"Namaste! Thanks for calling {biz.name}. You can talk to me in English or Hindi. "
+                        f"How can I help you today?")
+        s = settings
+        xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+<Response>
+  <Connect action={quoteattr(f"https://{s.public_host}/handoff")}>
+    <ConversationRelay url={quoteattr(s.ws_url)} welcomeGreeting={quoteattr(greeting)}
+        language="en-IN" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(s.english_voice)}
+        transcriptionProvider={quoteattr(s.transcription_provider)} interruptible="any" dtmfDetection="true">
+      <Language code="en-IN" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(s.english_voice)}
+          transcriptionProvider={quoteattr(s.transcription_provider)} />
+      <Language code="hi-IN" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(s.hindi_voice)}
+          transcriptionProvider={quoteattr(s.transcription_provider)} />
+    </ConversationRelay>
+  </Connect>
+</Response>"""
+        return Response(content=xml, media_type="text/xml")
+
+    # --- After the AI part of the call ends ---------------------------------------------
+
+    @app.post("/handoff")
+    async def handoff(request: Request) -> Response:
+        form = await verify_twilio(request)
+        try:
+            data = json.loads(form.get("HandoffData") or "{}")
+        except json.JSONDecodeError:
+            data = {}
+        if data.get("action") == "transfer" and settings.owner_phone:
+            caller_id = settings.twilio_phone_number or form.get("To", "")
+            xml = (f'<?xml version="1.0" encoding="UTF-8"?><Response>'
+                   f'<Dial callerId={quoteattr(caller_id)} timeout="25">{escape(settings.owner_phone)}</Dial>'
+                   f'<Say voice="Google.en-IN-Neural2-A">Sorry, no one could pick up. We will call you back soon.</Say>'
+                   f'</Response>')
+        else:
+            xml = '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>'
+        return Response(content=xml, media_type="text/xml")
+
+    # --- Live conversation -------------------------------------------------------------
+
+    @app.websocket("/ws")
+    async def conversation(ws: WebSocket) -> None:
+        await ws.accept()
+        ctx: CallContext | None = None
+        agent: Agent | None = None
+        task: asyncio.Task | None = None
+
+        async def send(payload: dict) -> None:
+            await ws.send_text(json.dumps(payload, ensure_ascii=False))
+
+        async def reply_to(text: str) -> None:
+            assert ctx and agent
+            store.append_turn(ctx.call_sid, "caller", text)
+            answer = await agent.respond(text)
+            actions, ctx.pending = ctx.pending, []
+            # Switch the voice before speaking, so a Hindi reply is read by the Hindi voice.
+            for a in actions:
+                if a["type"] == "language":
+                    code = LANGS[a["language"]]
+                    await send({"type": "language", "ttsLanguage": code, "transcriptionLanguage": code})
+            await send({"type": "text", "token": answer, "last": True})
+            store.append_turn(ctx.call_sid, "agent", answer)
+            for a in actions:
+                if a["type"] in {"transfer", "hangup"}:
+                    # Let the last sentence finish playing before Twilio leaves the relay.
+                    await asyncio.sleep(min(8.0, 1.5 + len(answer) / 14))
+                    store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome or "completed")
+                    handoff_data = {"action": "transfer" if a["type"] == "transfer" else "hangup",
+                                    "reason": a.get("reason", "")}
+                    await send({"type": "end", "handoffData": json.dumps(handoff_data)})
+                    return
+
+        try:
+            while True:
+                message = json.loads(await ws.receive_text())
+                kind = message.get("type")
+                if kind == "setup":
+                    caller = message.get("from", "")
+                    ctx = CallContext(call_sid=message["callSid"], caller=caller, biz=biz, settings=settings,
+                                      store=store, notifier=notifier)
+                    agent = Agent(ctx, generate, settings.gemini_model)
+                    store.start_call(ctx.call_sid, caller)
+                    log.info("Call %s from %s", ctx.call_sid, caller)
+                elif kind == "prompt" and ctx and agent:
+                    text = (message.get("voicePrompt") or "").strip()
+                    if not text:
+                        continue
+                    if task and not task.done():
+                        task.cancel()
+                    task = asyncio.create_task(reply_to(text))
+                elif kind == "dtmf" and ctx and agent:
+                    digit = message.get("digit", "")
+                    if task and not task.done():
+                        task.cancel()
+                    task = asyncio.create_task(reply_to(f"(The caller pressed {digit} on the keypad.)"))
+                elif kind == "interrupt" and agent:
+                    if task and not task.done():
+                        task.cancel()
+                    agent.note_interruption(message.get("utteranceUntilInterrupt", ""))
+                elif kind == "error":
+                    log.error("ConversationRelay error: %s", message.get("description"))
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if task and not task.done():
+                task.cancel()
+            if ctx:
+                store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome or "completed")
+                log.info("Call %s ended (%s)", ctx.call_sid, ctx.outcome or "completed")
+
+    # --- Owner dashboard ---------------------------------------------------------------
+
+    def check_token(request: Request) -> None:
+        if settings.dashboard_token and request.query_params.get("token") != settings.dashboard_token:
+            raise HTTPException(status_code=401, detail="add ?token=... to the URL")
+
+    @app.get("/api/state")
+    async def state(request: Request) -> JSONResponse:
+        check_token(request)
+        today = now_local(biz).replace(hour=0, minute=0)
+        return JSONResponse({
+            "business": biz.name,
+            "bookings": store.all_bookings(today - timedelta(days=1)),
+            "messages": store.recent_messages(),
+            "calls": store.recent_calls(),
+        })
+
+    @app.get("/", response_class=HTMLResponse)
+    @app.get("/dashboard", response_class=HTMLResponse)
+    async def dashboard(request: Request) -> HTMLResponse:
+        check_token(request)
+        from .dashboard import PAGE
+
+        return HTMLResponse(PAGE.replace("{{BUSINESS}}", escape(biz.name)))
+
+    @app.get("/health")
+    async def health() -> dict:
+        return {"ok": True}
+
+    return app

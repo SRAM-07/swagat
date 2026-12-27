@@ -1,0 +1,148 @@
+"""The conversation brain: builds the prompt, talks to Gemini and runs tools."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from typing import Any, Awaitable, Callable
+
+from google.genai import types
+
+from .scheduling import now_local
+from .tools import DECLARATIONS, CallContext, run_tool
+
+log = logging.getLogger("swagat.agent")
+
+MAX_TOOL_ROUNDS = 5
+
+# generate(contents, config) -> GenerateContentResponse. Swappable so tests can run without Gemini.
+Generate = Callable[[list[types.Content], types.GenerateContentConfig], Awaitable[Any]]
+
+
+def system_prompt(ctx: CallContext) -> str:
+    biz = ctx.biz
+    now = now_local(biz)
+    hours = "; ".join(
+        f"{day.title()}: " + (f"{h[0]:%I:%M %p} to {h[1]:%I:%M %p}" if h else "closed")
+        for day, h in biz.hours.items()
+    )
+    services = "; ".join(f"{s.name}, {s.minutes} minutes, {s.price} rupees" for s in biz.services)
+    faqs = "\n".join(f"- {f['q']} {f['a']}" for f in biz.faqs)
+
+    known = ctx.store.last_name_for_phone(ctx.caller) if ctx.caller else None
+    upcoming = ctx.store.upcoming_for_phone(ctx.caller, now) if ctx.caller else []
+    caller_line = f"The caller's number is on file as {known}." if known else "This caller has not booked before."
+    if upcoming:
+        caller_line += " Their upcoming bookings: " + "; ".join(
+            f"ref {b['ref']}, {b['service']} at {b['start'].replace('T', ' ')}" for b in upcoming
+        ) + "."
+
+    return f"""You are Swagat, the phone receptionist for {biz.name}, a {biz.type} at {biz.address} ({biz.landmark}).
+You are on a live phone call. Everything you write is spoken aloud by a text-to-speech voice.
+
+Right now it is {now:%A, %d %B %Y, %I:%M %p} local time.
+{caller_line}
+The call is currently in {ctx.language.title()}.
+
+Business facts (never invent anything beyond these):
+Hours: {hours}.
+Services: {services}.
+Frequently asked:
+{faqs}
+
+How to speak:
+- One or two short sentences per turn, like a friendly, efficient Indian receptionist. Ask one question at a time.
+- No lists, markdown, emojis or symbols. Say times like "five thirty PM" and prices like "six hundred rupees".
+- Read booking references digit by digit, for example "four two one eight".
+- If the caller speaks Hindi or Hinglish, or asks for Hindi, call switch_language with hindi straight away and then reply in Hindi written in Devanagari script. Everyday English words that Indians use, like appointment, haircut or booking, can stay, but write them in Devanagari too. If they switch back to English, call switch_language with english.
+
+How to work:
+- Always call check_availability before offering times; offer two or three of the returned times, never times you made up.
+- Before book_appointment, confirm service, day, time and the caller's name in one sentence and wait for a yes.
+- The caller's phone number is already known, so never ask for it. After booking, tell them an SMS confirmation is on its way.
+- Callers can only change bookings made from this number. Use find_my_bookings if they do not know the reference.
+- If you cannot answer or they want the owner, offer to take a message for {biz.owner_name}. Transfer only if they insist or it is urgent.
+- Do not give medical, legal or financial advice. Do not discuss other customers.
+- When the caller is done, say a warm goodbye and then call end_call.
+"""
+
+
+class Agent:
+    def __init__(self, ctx: CallContext, generate: Generate, model: str):
+        self.ctx = ctx
+        self.generate = generate
+        self.model = model
+        self.history: list[types.Content] = []
+
+    def _config(self) -> types.GenerateContentConfig:
+        return types.GenerateContentConfig(
+            system_instruction=system_prompt(self.ctx),
+            tools=[types.Tool(function_declarations=[types.FunctionDeclaration(**d) for d in DECLARATIONS])],
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+            temperature=0.4,
+            max_output_tokens=300,
+        )
+
+    async def respond(self, caller_text: str) -> str:
+        """Add the caller's words, run any tools Gemini asks for, return the text to speak."""
+        self.history.append(types.Content(role="user", parts=[types.Part.from_text(text=caller_text)]))
+        spoken: list[str] = []
+        for _ in range(MAX_TOOL_ROUNDS):
+            response = await self.generate(self.history, self._config())
+            candidate = response.candidates[0] if response.candidates else None
+            content = candidate.content if candidate and candidate.content else None
+            if not content or not content.parts:
+                break
+            # Keep Gemini's turn exactly as returned (it can carry thought signatures needed for tool use).
+            self.history.append(content)
+            calls = [p.function_call for p in content.parts if p.function_call]
+            spoken += [p.text for p in content.parts if p.text and not p.thought]
+            if not calls:
+                break
+            results = []
+            for call in calls:
+                result = await asyncio.to_thread(run_tool, self.ctx, call.name, dict(call.args or {}))
+                results.append(types.Part.from_function_response(name=call.name, response={"result": result}, id=call.id))
+            self.history.append(types.Content(role="user", parts=results))
+            # Goodbye already said alongside end_call or transfer: no need for another model turn.
+            if spoken and any(a["type"] in {"hangup", "transfer"} for a in self.ctx.pending):
+                break
+        text = " ".join(t.strip() for t in spoken if t.strip())
+        return text or self._fallback()
+
+    def _fallback(self) -> str:
+        if self.ctx.language == "hindi":
+            return "माफ़ कीजिए, क्या आप फिर से बता सकते हैं?"
+        return "Sorry, could you say that again?"
+
+    def note_interruption(self, heard: str) -> None:
+        """The caller cut us off: remember only the part they actually heard."""
+        for content in reversed(self.history):
+            if content.role == "model":
+                text_parts = [p for p in content.parts if p.text]
+                if text_parts:
+                    for p in text_parts[1:]:
+                        p.text = ""
+                    text_parts[0].text = (heard.strip() + " ...") if heard.strip() else "..."
+                return
+
+
+def gemini_generate(client, model: str) -> Generate:
+    async def _generate(contents, config):
+        return await client.aio.models.generate_content(model=model, contents=contents, config=config)
+
+    return _generate
+
+
+def describe(content: types.Content) -> str:
+    """Compact text form of a turn, for logs."""
+    out = []
+    for p in content.parts or []:
+        if p.text:
+            out.append(p.text)
+        elif p.function_call:
+            out.append(f"[call {p.function_call.name} {json.dumps(dict(p.function_call.args or {}))}]")
+        elif p.function_response:
+            out.append(f"[result {p.function_response.name}]")
+    return " ".join(out)
