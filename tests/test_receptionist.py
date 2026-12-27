@@ -143,7 +143,8 @@ def test_full_call_books_in_hindi_and_hangs_up(settings, monkeypatch):
 
     state = client.get("/api/state").json()
     assert state["bookings"][0]["customer_name"] == "Ravi" and state["bookings"][0]["language"] == "hindi"
-    assert state["calls"][0]["outcome"] == "booked" and len(state["calls"][0]["transcript"]) == 8
+    assert state["calls"][0]["outcome"] == "booked" and len(state["calls"][0]["transcript"]) == 9
+    assert state["calls"][0]["transcript"][0]["role"] == "agent"  # the greeting is logged too
     # The prompt tells Gemini about the language switch on the next turn.
     assert "currently in Hindi" in seen_configs[-1].system_instruction
 
@@ -298,3 +299,10 @@ def test_declines_and_missed_calls_move_down_the_list(settings):
     # A late duplicate callback changes nothing
     client.post(f"/offer-status?offer={dialled[0][1]}", data={"CallStatus": "completed"})
     assert len(dialled) == 3
+
+
+def test_waitlist_needs_a_real_name(ctx):
+    day = an_open_day(ctx.biz).isoformat()
+    r = run_tool(ctx, "join_waitlist", {"customer_name": "Guest", "service": "Facial", "date": day})
+    assert r["joined"] is False and "name" in r["reason"]
+    assert run_tool(ctx, "join_waitlist", {"customer_name": "asha", "service": "Facial", "date": day})["name"] == "Asha"
