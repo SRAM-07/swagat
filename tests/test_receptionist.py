@@ -167,3 +167,39 @@ def test_bad_twilio_signature_is_rejected(settings):
 
     sig = RequestValidator("secret").compute_signature("https://example.test/twiml", {"From": CALLER})
     assert client.post("/twiml", data={"From": CALLER}, headers={"X-Twilio-Signature": sig}).status_code == 200
+
+
+def test_outbound_call_treats_dialled_number_as_caller(settings, monkeypatch):
+    async def fake_generate(contents, config):
+        return model_turn(text("Hello!"))
+
+    client = TestClient(create_app(settings, generate=fake_generate))
+    # A booking under the dialled number, so the greeting proves we used `To`, not `From`.
+    store = client.app.state.store
+    biz = client.app.state.biz
+    day = an_open_day(biz)
+    store.create_booking(customer_name="Meera", phone=CALLER, service="Facial",
+                         start=datetime.combine(day, datetime.min.time()).replace(hour=11), minutes=60,
+                         language="english", call_sid="x", is_free=lambda: True)
+    twiml = client.post("/twiml", data={"Direction": "outbound-api", "From": "+17312510297", "To": CALLER}).text
+    assert "welcome back" in twiml and "Meera" in twiml
+
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CAout", "from": "+17312510297", "to": CALLER,
+                                 "direction": "outbound-api"}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "hi", "last": True}))
+        assert json.loads(ws.receive_text())["token"] == "Hello!"
+    assert client.get("/api/state").json()["calls"][0]["phone"] == CALLER
+
+
+def test_call_me_checks_token_and_number(settings):
+    settings.dashboard_token = "tok"
+
+    async def never(contents, config):
+        raise AssertionError
+
+    client = TestClient(create_app(settings, generate=never))
+    assert client.post("/api/call-me", json={"to": CALLER}).status_code == 401
+    assert client.post("/api/call-me?token=tok", json={"to": "98000"}).status_code == 400
+    # Valid request, but Twilio is not configured in tests.
+    assert client.post("/api/call-me?token=tok", json={"to": CALLER}).status_code == 503
