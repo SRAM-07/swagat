@@ -27,6 +27,8 @@ class CallContext:
     settings: Settings
     store: Store
     notifier: Notifier
+    waitlister: object | None = None    # receptionist.waitlist.Waitlister
+    offer: dict | None = None           # set on outbound waitlist calls (see Waitlister.describe_offer)
     language: str = "english"           # english | hindi
     # Actions for the WebSocket loop to carry out after the reply is spoken.
     pending: list[dict] = field(default_factory=list)
@@ -178,6 +180,8 @@ def cancel_appointment(ctx: CallContext, reference: str) -> dict:
                 "bookings_for_this_number": [_public(x, now.date()) for x in ctx.store.upcoming_for_phone(ctx.caller, now)]}
     ctx.store.cancel_booking(b["ref"])
     ctx.outcome = "cancelled"
+    if ctx.waitlister:
+        ctx.waitlister.slot_freed(datetime.fromisoformat(b["start"]), b["minutes"])
     ctx.notifier.sms(ctx.caller, f"{ctx.biz.name}: your {b['service']} booking (ref {b['ref']}) is cancelled.")
     ctx.notifier.sms_owner(f"Cancelled {b['ref']}: {b['customer_name']}, {b['service']}, {b['start']}")
     ctx.notifier.booking_changed("cancelled", b)
@@ -198,7 +202,72 @@ def reschedule_appointment(ctx: CallContext, reference: str, new_date: str, new_
         return {"rescheduled": False, "reason": result.get("reason") or result.get("error")}
     ctx.outcome = "rescheduled"
     ctx.notifier.booking_changed("cancelled (moved)", old)
+    if ctx.waitlister:
+        ctx.waitlister.slot_freed(datetime.fromisoformat(old["start"]), old["minutes"])
     return {"rescheduled": True, "old": _public(old, now.date()), "new": {k: v for k, v in result.items() if k != "booked"}}
+
+
+def join_waitlist(ctx: CallContext, customer_name: str, service: str, date: str,
+                  earliest_time: str | None = None, latest_time: str | None = None) -> dict:
+    biz = ctx.biz
+    now = now_local(biz)
+    svc = biz.find_service(service)
+    if not svc:
+        return {"error": "unknown service", "services": [s.name for s in biz.services]}
+    try:
+        day = _parse_date(date, now.date())
+        earliest = _parse_time(earliest_time).strftime("%H:%M") if earliest_time else None
+        latest = _parse_time(latest_time).strftime("%H:%M") if latest_time else None
+    except ValueError as e:
+        return {"error": str(e)}
+    if day < now.date() or not opening_window(biz, day):
+        return {"joined": False, "reason": "we are not open that day"}
+    entry = ctx.store.add_waitlist(customer_name=customer_name.strip().title(), phone=ctx.caller, service=svc.name,
+                                   minutes=svc.minutes, day=day.isoformat(), earliest=earliest, latest=latest,
+                                   language=ctx.language)
+    ctx.outcome = ctx.outcome or "waitlisted"
+    window = "any time"
+    if earliest or latest:
+        window = f"between {earliest or 'opening'} and {latest or 'closing'}"
+    return {"joined": True, "name": entry["customer_name"], "service": svc.name,
+            "day": _say_day(day, now.date()), "window": window,
+            "promise": "we will phone this number automatically the moment a matching slot opens"}
+
+
+def accept_offer(ctx: CallContext) -> dict:
+    if not (ctx.offer and ctx.waitlister):
+        return {"error": "this is not a waitlist offer call"}
+    entry, start = ctx.offer["entry"], ctx.offer["start"]
+    biz = ctx.biz
+    booking = ctx.store.create_booking(
+        customer_name=entry["customer_name"], phone=entry["phone"], service=entry["service"], start=start,
+        minutes=entry["minutes"], language=ctx.language, call_sid=ctx.call_sid,
+        is_free=lambda: is_free(biz, ctx.store, start, entry["minutes"]),
+    )
+    if not booking:
+        ctx.waitlister.offer_finished(ctx.offer["id"], "taken")
+        return {"booked": False, "reason": "sorry, someone else booked it a moment ago; they stay on the waitlist"}
+    ctx.store.finish_offer(ctx.offer["id"], "accepted", booking_ref=booking["ref"])
+    ctx.store.set_waitlist_status(entry["id"], "booked")
+    ctx.outcome = "filled from waitlist"
+    now = now_local(biz)
+    when = start.strftime("%a %d %b, %I:%M %p")
+    ctx.notifier.sms(entry["phone"], f"{biz.name}: {entry['service']} booked for {booking['customer_name']} on {when}. "
+                                     f"Ref {booking['ref']}. {biz.address}.")
+    ctx.notifier.sms_owner(f"Waitlist filled a cancelled slot: {booking['customer_name']} ({entry['phone']}), "
+                           f"{entry['service']}, {when}. Ref {booking['ref']}")
+    ctx.notifier.booking_changed("booked (waitlist)", booking)
+    return {"booked": True, **_public(booking, now.date())}
+
+
+def decline_offer(ctx: CallContext, keep_on_waitlist: bool = True) -> dict:
+    if not (ctx.offer and ctx.waitlister):
+        return {"error": "this is not a waitlist offer call"}
+    if not keep_on_waitlist:
+        ctx.store.set_waitlist_status(ctx.offer["entry"]["id"], "removed")
+    ctx.waitlister.offer_finished(ctx.offer["id"], "declined")
+    ctx.outcome = "declined offer"
+    return {"declined": True, "still_on_waitlist": keep_on_waitlist}
 
 
 def take_message(ctx: CallContext, caller_name: str, message: str, urgent: bool = False) -> dict:
@@ -235,7 +304,8 @@ def end_call(ctx: CallContext) -> dict:
 TOOLS = {
     f.__name__: f
     for f in (check_availability, book_appointment, find_my_bookings, cancel_appointment,
-              reschedule_appointment, take_message, transfer_to_human, switch_language, end_call)
+              reschedule_appointment, join_waitlist, accept_offer, decline_offer, take_message,
+              transfer_to_human, switch_language, end_call)
 }
 
 _DATE = {"type": "string", "description": "Date as YYYY-MM-DD in the business time zone."}
@@ -290,6 +360,34 @@ DECLARATIONS = [
             "type": "object",
             "properties": {"reference": {"type": "string"}, "new_date": _DATE, "new_time": _TIME},
             "required": ["reference", "new_date", "new_time"],
+        },
+    },
+    {
+        "name": "join_waitlist",
+        "description": "Put the caller on the waitlist when nothing suitable is free. Swagat will phone them automatically if a matching slot opens.",
+        "parameters_json_schema": {
+            "type": "object",
+            "properties": {
+                "customer_name": {"type": "string"},
+                "service": {"type": "string"},
+                "date": _DATE,
+                "earliest_time": {**_TIME, "description": "Optional earliest acceptable start, HH:MM."},
+                "latest_time": {**_TIME, "description": "Optional latest acceptable start, HH:MM."},
+            },
+            "required": ["customer_name", "service", "date"],
+        },
+    },
+    {
+        "name": "accept_offer",
+        "description": "On a waitlist offer call: book the offered slot once the person says yes.",
+        "parameters_json_schema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "decline_offer",
+        "description": "On a waitlist offer call: the person does not want the offered slot.",
+        "parameters_json_schema": {
+            "type": "object",
+            "properties": {"keep_on_waitlist": {"type": "boolean", "description": "False if they no longer want to be called."}},
         },
     },
     {

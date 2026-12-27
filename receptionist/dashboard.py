@@ -33,6 +33,7 @@ PAGE = r"""<!DOCTYPE html>
   .callme input { font:inherit; padding:7px 10px; border:1px solid var(--line); border-radius:8px; width:170px; }
   .callme button { font:inherit; padding:7px 14px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; }
   .callme button:disabled { opacity:.6; cursor:default; }
+  .mini { font:inherit; font-size:12px; padding:3px 10px; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; }
   #callmsg { font-size:13px; color:var(--muted); max-width:320px; }
   @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
 </style>
@@ -47,6 +48,8 @@ PAGE = r"""<!DOCTYPE html>
 <main>
   <div style="display:grid; gap:20px">
     <section><h2>Bookings</h2><div id="bookings" class="empty">No bookings yet.</div></section>
+    <section><h2>Waitlist auto-fill</h2><div id="offers" class="empty">When a booking is cancelled, Swagat phones the waitlist here.</div>
+      <div id="waitlist" class="empty" style="margin-top:12px"></div></section>
     <section><h2>Messages for you</h2><div id="messages" class="empty">No messages yet.</div></section>
   </div>
   <section><h2>Recent calls</h2><div id="calls" class="empty">No calls yet.</div></section>
@@ -66,11 +69,23 @@ async function refresh() {
     document.getElementById("status").textContent = "● live";
 
     document.getElementById("bookings").innerHTML = d.bookings.length ? `<table>
-      <tr><th>When</th><th>Name</th><th>Service</th><th>Ref</th><th>Lang</th></tr>
+      <tr><th>When</th><th>Name</th><th>Service</th><th>Ref</th><th>Lang</th><th></th></tr>
       ${d.bookings.map(b => `<tr class="${b.status === "cancelled" ? "cancelled" : ""} ${mark("b" + b.ref + b.status)}">
         <td>${when(b.start)}</td><td>${esc(b.customer_name)}<br><small>${esc(b.phone)}</small></td>
-        <td>${esc(b.service)}</td><td>${esc(b.ref)}</td><td><span class="tag">${esc(b.language || "")}</span></td></tr>`).join("")}
+        <td>${esc(b.service)}</td><td>${esc(b.ref)}</td><td><span class="tag">${esc(b.language || "")}</span></td>
+        <td>${b.status === "booked" ? `<button class="mini" data-cancel="${esc(b.ref)}">Cancel</button>` : ""}</td></tr>`).join("")}
     </table>` : "No bookings yet.";
+
+    const label = {calling: "📞 calling…", accepted: "✅ took the slot", declined: "declined", no_answer: "no answer",
+                   no_decision: "hung up", taken: "slot already taken", failed: "call failed"};
+    document.getElementById("offers").innerHTML = d.offers.length ? `<table>
+      ${d.offers.map(o => `<tr class="${mark("o" + o.id + o.status)}"><td>${when(o.slot_start)}</td>
+        <td><b>${esc(o.customer_name)}</b> <small>${esc(o.phone)}</small><br>${esc(o.service)}</td>
+        <td><span class="tag ${o.status === "accepted" ? "" : o.status === "calling" ? "urgent" : ""}">${label[o.status] || esc(o.status)}</span></td></tr>`).join("")}
+    </table>` : "When a booking is cancelled, Swagat phones the waitlist here.";
+    const waiting = d.waitlist.filter(w => w.status === "waiting");
+    document.getElementById("waitlist").innerHTML = waiting.length ? `<small><b>Waiting:</b> ` +
+      waiting.map(w => `${esc(w.customer_name)} (${esc(w.service)}, ${esc(w.day)}${w.earliest || w.latest ? ", " + esc(w.earliest || "open") + "–" + esc(w.latest || "close") : ""})`).join(" · ") + `</small>` : "";
 
     document.getElementById("messages").innerHTML = d.messages.length ? `<table>
       ${d.messages.map(m => `<tr class="${mark("m" + m.id)}"><td>${when(m.created_at)}</td>
@@ -88,6 +103,13 @@ async function refresh() {
     document.getElementById("status").textContent = "○ reconnecting…";
   }
 }
+document.addEventListener("click", async (e) => {
+  const ref = e.target.dataset && e.target.dataset.cancel;
+  if (!ref || !confirm("Cancel booking " + ref + "? Swagat will offer the slot to the waitlist.")) return;
+  e.target.disabled = true;
+  await fetch(`/api/bookings/${encodeURIComponent(ref)}/cancel?token=` + encodeURIComponent(token), {method: "POST"});
+  refresh();
+});
 document.getElementById("callme").addEventListener("submit", async (e) => {
   e.preventDefault();
   const btn = e.target.querySelector("button"), msg = document.getElementById("callmsg");

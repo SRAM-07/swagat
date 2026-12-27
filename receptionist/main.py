@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import re
-from datetime import timedelta
+from datetime import datetime, timedelta
 from html import escape
 from xml.sax.saxutils import quoteattr
 
@@ -19,6 +19,7 @@ from .notify import Notifier
 from .scheduling import now_local
 from .store import Store
 from .tools import CallContext
+from .waitlist import Waitlister
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("swagat")
@@ -26,11 +27,12 @@ log = logging.getLogger("swagat")
 LANGS = {"english": "en-IN", "hindi": "hi-IN"}
 
 
-def create_app(settings: Settings | None = None, generate=None, business_file=None) -> FastAPI:
+def create_app(settings: Settings | None = None, generate=None, business_file=None, dialer=None) -> FastAPI:
     settings = settings or Settings()
     biz = load_business(business_file)
     store = Store(settings.db_path, tz=biz.tz)
     notifier = Notifier(settings)
+    waitlister = Waitlister(biz, settings, store, notifier, dialer=dialer)
 
     if generate is None:
         from google import genai
@@ -41,6 +43,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
 
     app = FastAPI(title="Swagat AI receptionist")
     app.state.settings, app.state.biz, app.state.store = settings, biz, store
+    app.state.waitlister = waitlister
 
     # --- Twilio request signing ----------------------------------------------------
 
@@ -63,22 +66,33 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
     @app.post("/twiml")
     async def twiml(request: Request) -> Response:
         form = await verify_twilio(request)
-        # For calls we place ourselves ("call me"), the customer is the number we dialled.
+        # For calls we place ourselves ("call me", waitlist offers), the customer is the number we dialled.
         outbound = form.get("Direction", "").startswith("outbound")
         caller = form.get("To", "") if outbound else form.get("From", "")
         name = store.last_name_for_phone(caller) if caller else None
-        if name:
+        language, offer_param = "english", ""
+        offer = waitlister.describe_offer(int(request.query_params["offer"])) if request.query_params.get("offer", "").isdigit() else None
+        if offer:
+            if form.get("AnsweredBy", "").startswith(("machine", "fax")):
+                waitlister.offer_finished(offer["id"], "no_answer")
+                return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>',
+                                media_type="text/xml")
+            greeting, language = offer_greeting(offer)
+            offer_param = f'\n      <Parameter name="offer" value="{offer["id"]}" />'
+        elif name:
             greeting = f"Namaste {name.split()[0]}, welcome back to {biz.name}! How can I help you today?"
         else:
             greeting = (f"Namaste! Thanks for calling {biz.name}. You can talk to me in English or Hindi. "
                         f"How can I help you today?")
         s = settings
+        lang_code = LANGS[language]
+        first_voice = s.hindi_voice if language == "hindi" else s.english_voice
         xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Connect action={quoteattr(f"https://{s.public_host}/handoff")}>
     <ConversationRelay url={quoteattr(s.ws_url)} welcomeGreeting={quoteattr(greeting)}
-        language="en-IN" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(s.english_voice)}
-        transcriptionProvider={quoteattr(s.transcription_provider)} interruptible="any" dtmfDetection="true">
+        language="{lang_code}" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(first_voice)}
+        transcriptionProvider={quoteattr(s.transcription_provider)} interruptible="any" dtmfDetection="true">{offer_param}
       <Language code="en-IN" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(s.english_voice)}
           transcriptionProvider={quoteattr(s.transcription_provider)} />
       <Language code="hi-IN" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(s.hindi_voice)}
@@ -87,6 +101,32 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
   </Connect>
 </Response>"""
         return Response(content=xml, media_type="text/xml")
+
+    def offer_greeting(offer: dict) -> tuple[str, str]:
+        entry, start = offer["entry"], offer["start"]
+        today = now_local(biz).date()
+        first = entry["customer_name"].split()[0]
+        if entry.get("language") == "hindi":
+            day = "आज" if start.date() == today else "कल" if start.date() == today + timedelta(days=1) else start.strftime("%d/%m")
+            hour = start.hour % 12 or 12
+            part = "सुबह" if start.hour < 12 else "दोपहर" if start.hour < 16 else "शाम"
+            mins = f" {start.minute}" if start.minute else ""
+            return (f"नमस्ते {first} जी, मैं {biz.name} से Swagat बोल रही हूँ। आप waitlist पर थे। "
+                    f"{day} {part} {hour}{mins} बजे {entry['service']} का slot अभी खाली हुआ है। क्या आप यह लेना चाहेंगे?", "hindi")
+        day = "today" if start.date() == today else "tomorrow" if start.date() == today + timedelta(days=1) else start.strftime("%A")
+        when = start.strftime("%I:%M %p").lstrip("0").replace(":00", "")
+        return (f"Hi {first}, this is Swagat from {biz.name}. You were on our waitlist, and a {entry['service']} "
+                f"slot just opened {day} at {when}. Would you like it?", "english")
+
+    @app.post("/offer-status")
+    async def offer_status(request: Request) -> Response:
+        form = await verify_twilio(request)
+        oid = request.query_params.get("offer", "")
+        if oid.isdigit():
+            # Any call that ends without a yes or no (no answer, busy, hung up) moves on to the next person.
+            status = form.get("CallStatus", "")
+            waitlister.offer_finished(int(oid), "no_answer" if status != "completed" else "no_decision")
+        return Response(status_code=204)
 
     # --- After the AI part of the call ends ---------------------------------------------
 
@@ -149,7 +189,12 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                     outbound = str(message.get("direction", "")).startswith("outbound")
                     caller = message.get("to", "") if outbound else message.get("from", "")
                     ctx = CallContext(call_sid=message["callSid"], caller=caller, biz=biz, settings=settings,
-                                      store=store, notifier=notifier)
+                                      store=store, notifier=notifier, waitlister=waitlister)
+                    offer_id = str((message.get("customParameters") or {}).get("offer", ""))
+                    if offer_id.isdigit():
+                        ctx.offer = waitlister.describe_offer(int(offer_id))
+                        if ctx.offer and ctx.offer["entry"].get("language") == "hindi":
+                            ctx.language = "hindi"
                     agent = Agent(ctx, generate, settings.gemini_model)
                     store.start_call(ctx.call_sid, caller)
                     log.info("Call %s from %s", ctx.call_sid, caller)
@@ -177,6 +222,8 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             if task and not task.done():
                 task.cancel()
             if ctx:
+                if ctx.offer:
+                    waitlister.offer_finished(ctx.offer["id"], "no_decision")
                 store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome or "completed")
                 log.info("Call %s ended (%s)", ctx.call_sid, ctx.outcome or "completed")
 
@@ -223,7 +270,20 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             "bookings": store.all_bookings(today - timedelta(days=1)),
             "messages": store.recent_messages(),
             "calls": store.recent_calls(),
+            "waitlist": store.recent_waitlist(),
+            "offers": store.recent_offers(),
         })
+
+    @app.post("/api/bookings/{ref}/cancel")
+    async def owner_cancel(ref: str, request: Request) -> JSONResponse:
+        """The owner cancels from the dashboard (e.g. the customer phoned or messaged)."""
+        check_token(request)
+        b = store.get_booking(ref)
+        if not b or not store.cancel_booking(ref):
+            raise HTTPException(status_code=404, detail="no active booking with that reference")
+        notifier.booking_changed("cancelled by owner", b)
+        waitlister.slot_freed(datetime.fromisoformat(b["start"]), b["minutes"])
+        return JSONResponse({"cancelled": ref})
 
     @app.get("/", response_class=HTMLResponse)
     @app.get("/dashboard", response_class=HTMLResponse)

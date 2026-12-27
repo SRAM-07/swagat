@@ -36,6 +36,32 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS waitlist (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    customer_name TEXT NOT NULL,
+    phone TEXT NOT NULL,
+    service TEXT NOT NULL,
+    minutes INTEGER NOT NULL,
+    day TEXT NOT NULL,             -- YYYY-MM-DD
+    earliest TEXT,                 -- HH:MM or NULL for any time
+    latest TEXT,                   -- HH:MM or NULL
+    language TEXT,
+    status TEXT NOT NULL DEFAULT 'waiting',   -- waiting | booked | removed
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS offers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    waitlist_id INTEGER NOT NULL,
+    slot_start TEXT NOT NULL,      -- the freed slot, local ISO time
+    slot_minutes INTEGER NOT NULL, -- length of the freed gap
+    status TEXT NOT NULL DEFAULT 'calling',  -- calling | accepted | declined | no_answer | taken | failed
+    call_sid TEXT,
+    booking_ref TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS calls (
     call_sid TEXT PRIMARY KEY,
     phone TEXT,
@@ -144,6 +170,75 @@ class Store:
 
     def recent_messages(self, limit: int = 50) -> list[dict]:
         return self._query("SELECT * FROM messages ORDER BY id DESC LIMIT ?", (limit,))
+
+    # --- waitlist and offers -----------------------------------------------
+
+    def add_waitlist(self, *, customer_name: str, phone: str, service: str, minutes: int, day: str,
+                     earliest: str | None, latest: str | None, language: str | None) -> dict:
+        with self._tx() as conn:
+            # One entry per person, service and day: a repeat request just updates the time window.
+            row = conn.execute(
+                "SELECT id FROM waitlist WHERE phone=? AND service=? AND day=? AND status='waiting'",
+                (phone, service, day)).fetchone()
+            if row:
+                conn.execute("UPDATE waitlist SET customer_name=?, earliest=?, latest=?, language=? WHERE id=?",
+                             (customer_name, earliest, latest, language, row["id"]))
+                wid = row["id"]
+            else:
+                wid = conn.execute(
+                    "INSERT INTO waitlist (customer_name, phone, service, minutes, day, earliest, latest, language, created_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    (customer_name, phone, service, minutes, day, earliest, latest, language, self._now())).lastrowid
+            return dict(conn.execute("SELECT * FROM waitlist WHERE id=?", (wid,)).fetchone())
+
+    def waiting_on_day(self, day: str) -> list[dict]:
+        return self._query("SELECT * FROM waitlist WHERE status='waiting' AND day=? ORDER BY id", (day,))
+
+    def get_waitlist(self, wid: int) -> dict | None:
+        rows = self._query("SELECT * FROM waitlist WHERE id=?", (wid,))
+        return rows[0] if rows else None
+
+    def set_waitlist_status(self, wid: int, status: str) -> None:
+        with self._tx() as conn:
+            conn.execute("UPDATE waitlist SET status=? WHERE id=?", (status, wid))
+
+    def recent_waitlist(self, limit: int = 50) -> list[dict]:
+        return self._query("SELECT * FROM waitlist ORDER BY id DESC LIMIT ?", (limit,))
+
+    def create_offer(self, *, waitlist_id: int, slot_start: str, slot_minutes: int) -> dict:
+        with self._tx() as conn:
+            now = self._now()
+            oid = conn.execute(
+                "INSERT INTO offers (waitlist_id, slot_start, slot_minutes, created_at, updated_at) VALUES (?,?,?,?,?)",
+                (waitlist_id, slot_start, slot_minutes, now, now)).lastrowid
+            return dict(conn.execute("SELECT * FROM offers WHERE id=?", (oid,)).fetchone())
+
+    def get_offer(self, oid: int) -> dict | None:
+        rows = self._query("SELECT * FROM offers WHERE id=?", (oid,))
+        return rows[0] if rows else None
+
+    def finish_offer(self, oid: int, status: str, *, booking_ref: str | None = None,
+                     only_if: str | None = "calling") -> bool:
+        """Move an offer to a final status. Returns False if it had already moved on."""
+        with self._tx() as conn:
+            sql = "UPDATE offers SET status=?, booking_ref=COALESCE(?, booking_ref), updated_at=? WHERE id=?"
+            args: tuple = (status, booking_ref, self._now(), oid)
+            if only_if:
+                sql += " AND status=?"
+                args += (only_if,)
+            return conn.execute(sql, args).rowcount == 1
+
+    def set_offer_call(self, oid: int, call_sid: str) -> None:
+        with self._tx() as conn:
+            conn.execute("UPDATE offers SET call_sid=? WHERE id=?", (call_sid, oid))
+
+    def offers_for_slot(self, slot_start: str) -> list[dict]:
+        return self._query("SELECT * FROM offers WHERE slot_start=? ORDER BY id", (slot_start,))
+
+    def recent_offers(self, limit: int = 30) -> list[dict]:
+        return self._query(
+            "SELECT o.*, w.customer_name, w.phone, w.service FROM offers o JOIN waitlist w ON w.id=o.waitlist_id"
+            " ORDER BY o.id DESC LIMIT ?", (limit,))
 
     # --- calls ------------------------------------------------------------
 
