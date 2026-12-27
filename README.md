@@ -1,0 +1,88 @@
+# Swagat: a bilingual AI phone receptionist
+
+Swagat answers the phone for small Indian businesses (salons, clinics, coaching centres) in **English or Hindi**, books and changes appointments against real opening hours and capacity, takes messages, transfers to the owner when it should, and texts the caller a confirmation. The owner watches every call live on a dashboard.
+
+Built for the **Twilio Voice AI Hackathon** (Track 1: The Voice AI Agent) with **Twilio ConversationRelay** and **Google Gemini**.
+
+## Why
+
+Most small shops in India miss calls while they are busy with a customer, and many callers are more comfortable in Hindi than English. A missed call is a lost booking. Swagat picks up every call, in the caller's language, and does the actual work instead of just answering questions.
+
+## What it does on a call
+
+- **Switches language mid-call.** Start in English, say something in Hindi, and the voice and speech recognition switch to Hindi (Devanagari replies spoken by a Hindi voice). Switch back any time.
+- **Books real slots.** Checks opening hours, service length, how many chairs are free and the booking window. It never offers a time it has not checked, and re-checks the slot at the moment of booking, so two callers cannot get the same chair.
+- **Knows returning callers.** Greets them by name and knows their upcoming bookings.
+- **Cancels and reschedules safely.** Callers can only change bookings made from their own number. A failed reschedule keeps the original booking.
+- **Takes messages and transfers.** Messages (with an urgent flag) go to the owner by SMS. If the caller insists on a person, the call is transferred to the owner's phone.
+- **Handles interruptions.** If the caller talks over it, it stops, and remembers only what the caller actually heard.
+- **Confirms by SMS** with the booking reference and address.
+- **Live dashboard** for the owner: bookings, messages and full call transcripts, updating every few seconds.
+
+## How it works
+
+```
+Caller ──► Twilio number ──► POST /twiml ──► <ConversationRelay> (speech-to-text, text-to-speech, en-IN + hi-IN)
+                                                    │  WebSocket /ws (text in, text out)
+                                                    ▼
+                                           FastAPI server (this repo)
+                                           ├─ Gemini: conversation + tool calls
+                                           ├─ Tools: availability, book, cancel, reschedule,
+                                           │         message, transfer, switch language, hang up
+                                           ├─ SQLite: bookings, messages, call logs
+                                           ├─ Twilio SMS: confirmations and owner alerts
+                                           └─ Optional Google Sheets mirror
+```
+
+- `receptionist/main.py`: webhooks, the ConversationRelay WebSocket, transfer handoff, dashboard API.
+- `receptionist/agent.py`: system prompt and the Gemini tool-calling loop.
+- `receptionist/tools.py`: the actions, with all checks done in code, not left to the model.
+- `receptionist/scheduling.py`: hours, capacity and free-slot logic.
+- `business.yaml`: everything about the business. Edit it to use Swagat for any shop.
+
+## Run it
+
+You need Python 3.10+, a Twilio account with a phone number (ConversationRelay needs an upgraded account), a free [Gemini API key](https://aistudio.google.com/app/apikey) and [ngrok](https://ngrok.com/).
+
+```bash
+git clone <this repo> && cd swagat
+python -m venv .venv && source .venv/bin/activate   # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+cp .env.example .env                                 # then fill it in
+
+ngrok http 8080                                      # in a second terminal
+# put the ngrok host (without https://) in PUBLIC_HOST in .env
+python main.py
+```
+
+In the Twilio Console, open your phone number and under **A call comes in** set **Webhook**, **HTTP POST**, to `https://<PUBLIC_HOST>/twiml`. Call the number.
+
+Open `https://<PUBLIC_HOST>/dashboard?token=<DASHBOARD_TOKEN>` to watch calls live.
+
+### Or deploy free on Render
+
+In [Render](https://render.com), choose **New + → Blueprint**, pick this repo, and fill in the keys it asks for. Render sets the public host name automatically. Then set the Twilio webhook to `https://<your-app>.onrender.com/twiml`. Free Render apps sleep when idle, so open the dashboard once before calling to wake it up.
+
+Run the tests (no Twilio or Gemini needed, Gemini is replaced by a scripted stand-in):
+
+```bash
+pytest -q
+```
+
+## Try saying
+
+- "I want a men's haircut tomorrow evening."
+- "मुझे शनिवार को facial book करना है।"
+- "Can you move my booking to Sunday morning?"
+- "Is there parking?"
+- "I need to speak to the owner, it's about a bad haircut."
+
+## Notes
+
+- Requests to `/twiml` and `/handoff` are checked against Twilio's signature when `TWILIO_AUTH_TOKEN` is set.
+- SMS from a US Twilio number to Indian mobiles can be filtered by Indian carriers. Bookings are saved either way, and the SMS result is logged.
+- Swagat gives no medical, legal or financial advice and never discusses other customers.
+
+## License
+
+MIT, see [LICENSE](LICENSE).

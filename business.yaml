@@ -1,0 +1,62 @@
+# Everything the receptionist knows about the business.
+# Change this file to use Swagat for a different salon, clinic or shop.
+
+name: Glow Studio
+type: unisex salon
+address: 12th Main Road, Indiranagar, Bengaluru
+landmark: opposite the Indiranagar metro station, first floor above the bakery
+timezone: Asia/Kolkata
+
+# How many customers can be served at the same time (chairs, doctors, bays).
+capacity: 2
+# Appointments start on this grid, in minutes.
+slot_minutes: 30
+# How many days ahead callers can book.
+booking_window_days: 14
+
+# 24-hour times. Leave a day out, or set it to closed, to mark it closed.
+hours:
+  monday: closed
+  tuesday: "10:00-20:00"
+  wednesday: "10:00-20:00"
+  thursday: "10:00-20:00"
+  friday: "10:00-20:00"
+  saturday: "09:00-21:00"
+  sunday: "09:00-18:00"
+
+services:
+  - name: Haircut (men)
+    minutes: 30
+    price: 300
+  - name: Haircut (women)
+    minutes: 60
+    price: 600
+  - name: Beard trim
+    minutes: 15
+    price: 150
+  - name: Hair colour
+    minutes: 120
+    price: 1800
+  - name: Facial
+    minutes: 60
+    price: 900
+  - name: Manicure
+    minutes: 45
+    price: 500
+
+faqs:
+  - q: Is there parking?
+    a: Two-wheeler parking in front of the building. For cars, the metro station parking is a two minute walk.
+  - q: Which payment methods do you take?
+    a: UPI, all cards, and cash.
+  - q: Do you take walk-ins?
+    a: Yes, if a chair is free, but booking ahead is better on weekends.
+  - q: What hair products do you use?
+    a: Mostly L'Oreal Professionnel and Schwarzkopf.
+  - q: What is the cancellation policy?
+    a: Free cancellation up to two hours before the appointment.
+
+# Optional. If set, callers who ask for a person are transferred here,
+# and new bookings and messages are sent to this number by SMS.
+# Put the real number in the OWNER_PHONE environment variable, not here.
+owner_name: Meera
