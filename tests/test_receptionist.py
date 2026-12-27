@@ -1,0 +1,169 @@
+import json
+from datetime import datetime, timedelta
+
+import pytest
+from fastapi.testclient import TestClient
+from google.genai import types
+
+from receptionist.config import Settings, load_business
+from receptionist.main import create_app
+from receptionist.notify import Notifier
+from receptionist.scheduling import free_slots, next_open_days, now_local
+from receptionist.store import Store
+from receptionist.tools import CallContext, run_tool
+
+CALLER = "+919800000001"
+
+
+@pytest.fixture
+def settings(tmp_path):
+    return Settings(db_path=str(tmp_path / "t.db"), public_host="example.test", validate_signature=False,
+                    twilio_account_sid="", twilio_auth_token="", owner_phone="", send_sms=False)
+
+
+@pytest.fixture
+def ctx(settings):
+    return CallContext(call_sid="CA1", caller=CALLER, biz=load_business(), settings=settings,
+                       store=Store(settings.db_path), notifier=Notifier(settings))
+
+
+def an_open_day(biz):
+    return next_open_days(biz, now_local(biz).date() + timedelta(days=1))[0]
+
+
+def test_free_slots_respect_capacity_and_hours(ctx):
+    day = an_open_day(ctx.biz)
+    slots = free_slots(ctx.biz, ctx.store, day, 30, now_local(ctx.biz), limit=1000)
+    assert slots and all(s.date() == day for s in slots)
+    first = slots[0].strftime("%H:%M")
+    # Capacity is 2: two bookings fill the slot, a third is refused.
+    for name in ("Asha", "Bala"):
+        r = run_tool(ctx, "book_appointment", {"customer_name": name, "service": "Haircut (men)",
+                                               "date": day.isoformat(), "time": first})
+        assert r["booked"], r
+    r = run_tool(ctx, "book_appointment", {"customer_name": "Chitra", "service": "haircut men",
+                                           "date": day.isoformat(), "time": first})
+    assert not r["booked"] and "full" in r["reason"]
+
+
+def test_closed_day_offers_other_days(ctx):
+    today = now_local(ctx.biz).date()
+    monday = today + timedelta(days=(7 - today.weekday()) % 7 or 7)
+    r = run_tool(ctx, "check_availability", {"service": "Facial", "date": monday.isoformat()})
+    assert r["available"] is False and "closed" in r["reason"]
+    assert r["other_days"]
+
+
+def test_callers_can_only_cancel_their_own_bookings(ctx, settings):
+    day = an_open_day(ctx.biz)
+    r = run_tool(ctx, "book_appointment", {"customer_name": "asha rao", "service": "Facial",
+                                           "date": day.isoformat(), "time": "15:00"})
+    assert r["booked"] and r["name"] == "Asha Rao"
+    stranger = CallContext(call_sid="CA2", caller="+919800000002", biz=ctx.biz, settings=settings,
+                           store=ctx.store, notifier=ctx.notifier)
+    assert run_tool(stranger, "cancel_appointment", {"reference": r["reference"]})["cancelled"] is False
+    assert run_tool(ctx, "cancel_appointment", {"reference": r["reference"]})["cancelled"] is True
+
+
+def test_reschedule_restores_original_if_new_slot_is_bad(ctx):
+    day = an_open_day(ctx.biz)
+    r = run_tool(ctx, "book_appointment", {"customer_name": "Asha", "service": "Facial",
+                                           "date": day.isoformat(), "time": "11:00"})
+    bad = run_tool(ctx, "reschedule_appointment", {"reference": r["reference"], "new_date": day.isoformat(),
+                                                   "new_time": "03:00"})
+    assert bad["rescheduled"] is False
+    assert ctx.store.get_booking(r["reference"])["status"] == "booked"
+    good = run_tool(ctx, "reschedule_appointment", {"reference": r["reference"], "new_date": day.isoformat(),
+                                                    "new_time": "16:00"})
+    assert good["rescheduled"] is True
+    assert ctx.store.get_booking(r["reference"])["status"] == "cancelled"
+
+
+def test_transfer_without_owner_phone_falls_back_to_message(ctx):
+    assert run_tool(ctx, "transfer_to_human", {"reason": "complaint"})["transferred"] is False
+    assert run_tool(ctx, "take_message", {"caller_name": "Ravi", "message": "Call me back", "urgent": True})["saved"]
+    assert ctx.store.recent_messages()[0]["urgent"] == 1
+
+
+# --- end to end over the WebSocket, with a scripted stand-in for Gemini -----------------------
+
+def model_turn(*parts):
+    return types.GenerateContentResponse(candidates=[types.Candidate(content=types.Content(role="model", parts=list(parts)))])
+
+
+def call(name, **args):
+    return types.Part(function_call=types.FunctionCall(name=name, args=args))
+
+
+def text(t):
+    return types.Part.from_text(text=t)
+
+
+def test_full_call_books_in_hindi_and_hangs_up(settings, monkeypatch):
+    biz = load_business()
+    day = an_open_day(biz).isoformat()
+    script = [
+        model_turn(call("switch_language", language="hindi")),
+        model_turn(text("ज़रूर, आपको कौन सी service चाहिए?")),
+        model_turn(call("check_availability", service="Haircut (men)", date=day)),
+        model_turn(text("पाँच बजे और छह बजे खाली है।")),
+        model_turn(call("book_appointment", customer_name="Ravi", service="Haircut (men)", date=day, time="17:00")),
+        model_turn(text("हो गया! SMS आ रहा है।")),
+        model_turn(text("धन्यवाद!"), call("end_call")),
+        model_turn(text("धन्यवाद!")),
+    ]
+    seen_configs = []
+
+    async def fake_generate(contents, config):
+        seen_configs.append(config)
+        return script.pop(0)
+
+    monkeypatch.setattr("receptionist.main.asyncio.sleep", _no_sleep)
+    app = create_app(settings, generate=fake_generate)
+    client = TestClient(app)
+
+    twiml = client.post("/twiml", data={"From": CALLER, "CallSid": "CA9"}).text
+    assert "ConversationRelay" in twiml and 'code="hi-IN"' in twiml and "wss://example.test/ws" in twiml
+
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA9", "from": CALLER}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "मुझे haircut book करना है", "last": True}))
+        assert json.loads(ws.receive_text()) == {"type": "language", "ttsLanguage": "hi-IN", "transcriptionLanguage": "hi-IN"}
+        assert "service" in json.loads(ws.receive_text())["token"]
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "men's haircut, kal shaam", "last": True}))
+        assert "पाँच" in json.loads(ws.receive_text())["token"]
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "पाँच बजे, नाम Ravi", "last": True}))
+        assert "SMS" in json.loads(ws.receive_text())["token"]
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "बस, धन्यवाद", "last": True}))
+        assert json.loads(ws.receive_text())["token"] == "धन्यवाद!"
+        end = json.loads(ws.receive_text())
+        assert end["type"] == "end" and json.loads(end["handoffData"])["action"] == "hangup"
+
+    state = client.get("/api/state").json()
+    assert state["bookings"][0]["customer_name"] == "Ravi" and state["bookings"][0]["language"] == "hindi"
+    assert state["calls"][0]["outcome"] == "booked" and len(state["calls"][0]["transcript"]) == 8
+    # The prompt tells Gemini about the language switch on the next turn.
+    assert "currently in Hindi" in seen_configs[-1].system_instruction
+
+    # A returning caller is greeted by name.
+    assert "welcome back" in client.post("/twiml", data={"From": CALLER}).text
+    assert "Dashboard" in client.get("/dashboard").text or "Swagat" in client.get("/dashboard").text
+
+
+async def _no_sleep(_):
+    return None
+
+
+def test_bad_twilio_signature_is_rejected(settings):
+    settings.validate_signature, settings.twilio_auth_token = True, "secret"
+
+    async def never(contents, config):
+        raise AssertionError("not called")
+
+    client = TestClient(create_app(settings, generate=never))
+    assert client.post("/twiml", data={"From": CALLER}, headers={"X-Twilio-Signature": "nope"}).status_code == 403
+
+    from twilio.request_validator import RequestValidator
+
+    sig = RequestValidator("secret").compute_signature("https://example.test/twiml", {"From": CALLER})
+    assert client.post("/twiml", data={"From": CALLER}, headers={"X-Twilio-Signature": sig}).status_code == 200
