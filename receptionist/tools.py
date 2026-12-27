@@ -222,7 +222,13 @@ def join_waitlist(ctx: CallContext, customer_name: str, service: str, date: str,
         return {"error": str(e)}
     if day < now.date() or not opening_window(biz, day):
         return {"joined": False, "reason": "we are not open that day"}
-    entry = ctx.store.add_waitlist(customer_name=customer_name.strip().title(), phone=ctx.caller, service=svc.name,
+    name = customer_name.strip()
+    if not name or name.lower() in {"guest", "customer", "caller", "unknown", "sir", "madam"}:
+        known = ctx.store.last_name_for_phone(ctx.caller)
+        if not known:
+            return {"joined": False, "reason": "ask the caller for their name first"}
+        name = known
+    entry = ctx.store.add_waitlist(customer_name=name.title(), phone=ctx.caller, service=svc.name,
                                    minutes=svc.minutes, day=day.isoformat(), earliest=earliest, latest=latest,
                                    language=ctx.language)
     ctx.outcome = ctx.outcome or "waitlisted"

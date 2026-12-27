@@ -1,130 +1,336 @@
-"""The owner's live dashboard: bookings, messages and call transcripts, refreshed every few seconds."""
+"""The owner's live dashboard: today's numbers, the day's schedule, the live call, the waitlist
+and messages. Refreshes every two seconds from /api/state."""
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{BUSINESS}} · Swagat dashboard</title>
+<title>{{BUSINESS}} · Swagat</title>
 <style>
-  :root { --bg:#f6f5f2; --card:#fff; --ink:#1d1d1f; --muted:#6e6e73; --line:#e6e4df; --accent:#0f766e; --warn:#b45309; }
-  * { box-sizing: border-box; }
-  body { margin:0; font:15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
-  header { padding:20px 28px; display:flex; align-items:baseline; gap:12px; border-bottom:1px solid var(--line); background:var(--card); }
-  header h1 { margin:0; font-size:20px; }
-  header .live { color:var(--accent); font-size:13px; }
-  main { display:grid; grid-template-columns: 1.3fr 1fr; gap:20px; padding:24px 28px; max-width:1280px; }
-  section { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 18px; }
-  h2 { margin:0 0 12px; font-size:15px; letter-spacing:.02em; text-transform:uppercase; color:var(--muted); }
-  table { width:100%; border-collapse:collapse; }
-  td, th { text-align:left; padding:8px 6px; border-top:1px solid var(--line); vertical-align:top; }
-  th { font-weight:600; color:var(--muted); font-size:13px; border-top:none; }
-  .cancelled td { color:var(--muted); text-decoration:line-through; }
-  .new { animation: flash 2.5s ease-out; }
-  @keyframes flash { from { background:#ccfbf1; } to { background:transparent; } }
-  .tag { display:inline-block; font-size:12px; padding:1px 8px; border-radius:99px; background:#eef2f1; color:var(--accent); }
-  .tag.urgent { background:#fef3c7; color:var(--warn); }
-  .call { border-top:1px solid var(--line); padding:10px 0; }
-  .call summary { cursor:pointer; }
-  .turn { margin:6px 0 0 4px; }
-  .turn b { display:inline-block; width:58px; color:var(--muted); font-weight:600; }
-  .empty { color:var(--muted); }
+  :root {
+    --bg:#f6f4ef; --card:#ffffff; --ink:#1c1b19; --ink2:#55524c; --muted:#8a867e; --line:#e8e4dc;
+    --accent:#c8561b; --accent-soft:#fbeadf; --ok:#1f7a4d; --ok-soft:#e3f3ea; --warn:#9a6a00; --warn-soft:#fdf3d7;
+    --blue:#2457a6; --blue-soft:#e6eefb; --radius:14px;
+  }
+  * { box-sizing:border-box; }
+  html, body { margin:0; }
+  body { font:14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--ink); }
+  button, input { font:inherit; }
+
+  .top { display:flex; align-items:center; gap:14px; padding:14px 28px; background:var(--card); border-bottom:1px solid var(--line); position:sticky; top:0; z-index:5; }
+  .brand { display:flex; align-items:center; gap:10px; }
+  .mark { width:32px; height:32px; border-radius:9px; background:var(--accent); color:#fff; display:grid; place-items:center; font-weight:700; font-size:16px; }
+  .brand b { font-size:16px; letter-spacing:-.01em; }
+  .brand span { color:var(--muted); font-size:13px; display:block; margin-top:-2px; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:3px 10px; border-radius:99px; font-size:12px; font-weight:600; background:var(--ok-soft); color:var(--ok); }
+  .pill.off { background:#f1efe9; color:var(--muted); }
+  .dot { width:7px; height:7px; border-radius:50%; background:currentColor; }
+  .pill.live .dot { animation:pulse 1.4s infinite; }
+  @keyframes pulse { 50% { opacity:.25; } }
   .callme { margin-left:auto; display:flex; gap:8px; align-items:center; }
-  .callme input { font:inherit; padding:7px 10px; border:1px solid var(--line); border-radius:8px; width:170px; }
-  .callme button { font:inherit; padding:7px 14px; border:0; border-radius:8px; background:var(--accent); color:#fff; cursor:pointer; }
-  .callme button:disabled { opacity:.6; cursor:default; }
-  .mini { font:inherit; font-size:12px; padding:3px 10px; border:1px solid var(--line); border-radius:6px; background:#fff; cursor:pointer; }
-  #callmsg { font-size:13px; color:var(--muted); max-width:320px; }
-  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .callme input { padding:8px 12px; border:1px solid var(--line); border-radius:10px; width:180px; background:#fbfaf7; }
+  .btn { padding:8px 14px; border:0; border-radius:10px; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; }
+  .btn:disabled { opacity:.55; cursor:default; }
+  .btn.ghost { background:#fff; color:var(--ink2); border:1px solid var(--line); font-weight:500; padding:3px 10px; font-size:12px; }
+  .btn.ghost:hover { border-color:var(--accent); color:var(--accent); }
+  #callmsg { font-size:12px; color:var(--muted); max-width:240px; }
+
+  main { padding:22px 28px 40px; max-width:1360px; margin:0 auto; display:grid; gap:18px; }
+
+  .kpis { display:grid; grid-template-columns:repeat(5, 1fr); gap:14px; }
+  .kpi { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:14px 16px; }
+  .kpi .label { color:var(--muted); font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:.04em; }
+  .kpi .value { font-size:26px; font-weight:700; letter-spacing:-.02em; margin-top:4px; font-variant-numeric:tabular-nums; }
+  .kpi .sub { color:var(--ink2); font-size:12px; margin-top:2px; }
+  .kpi.hero { background:var(--ink); color:#fff; border-color:var(--ink); }
+  .kpi.hero .label { color:#c9c4b8; } .kpi.hero .sub { color:#e7e2d6; }
+
+  .grid { display:grid; grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); gap:18px; align-items:start; }
+  .col { display:grid; gap:18px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); overflow:hidden; }
+  .card > header { display:flex; align-items:center; gap:10px; padding:14px 18px; border-bottom:1px solid var(--line); }
+  .card > header h2 { margin:0; font-size:14px; font-weight:650; }
+  .card > header .hint { color:var(--muted); font-size:12px; margin-left:auto; }
+  .body { padding:14px 18px; }
+  .empty { color:var(--muted); padding:18px; text-align:center; }
+
+  .tabs { display:flex; gap:6px; margin-left:auto; flex-wrap:wrap; }
+  .tab { border:1px solid var(--line); background:#fbfaf7; border-radius:8px; padding:4px 10px; font-size:12px; cursor:pointer; color:var(--ink2); }
+  .tab.on { background:var(--ink); color:#fff; border-color:var(--ink); }
+  .sched { position:relative; margin:10px 0 4px 54px; }
+  .hour { position:absolute; left:-54px; right:0; border-top:1px dashed var(--line); font-size:11px; color:var(--muted); }
+  .hour span { position:relative; top:-8px; background:var(--card); padding-right:6px; }
+  .nowline { position:absolute; left:-6px; right:0; border-top:2px solid var(--accent); z-index:2; }
+  .nowline::before { content:""; position:absolute; left:-4px; top:-5px; width:8px; height:8px; border-radius:50%; background:var(--accent); }
+  .appt { position:absolute; border-radius:10px; padding:6px 10px; font-size:12px; overflow:hidden; border:1px solid; display:flex; gap:10px; align-items:flex-start; z-index:1; }
+  .appt b { font-size:13px; }
+  .appt .meta { color:var(--ink2); }
+  .appt.booked { background:var(--blue-soft); border-color:#c9d8f2; }
+  .appt.rescued { background:var(--ok-soft); border-color:#bfe3cf; }
+  .appt.cancelled { background:repeating-linear-gradient(135deg,#faf9f6,#faf9f6 6px,#f2f0eb 6px,#f2f0eb 12px); border-color:var(--line); color:var(--muted); }
+  .appt.cancelled b { text-decoration:line-through; }
+  .appt .act { margin-left:auto; flex:none; }
+  .appt.compact { padding:2px 8px; align-items:center; }
+  .appt.compact .txt { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; min-width:0; }
+  .appt.compact .act { padding:1px 8px; }
+  .badge { display:inline-block; font-size:11px; font-weight:600; padding:1px 8px; border-radius:99px; background:#f1efe9; color:var(--ink2); }
+  .badge.ok { background:var(--ok-soft); color:var(--ok); } .badge.warn { background:var(--warn-soft); color:var(--warn); }
+  .badge.hi { background:var(--accent-soft); color:var(--accent); }
+  .closed { padding:40px; text-align:center; color:var(--muted); }
+
+  .chat { display:flex; flex-direction:column; gap:8px; max-height:420px; overflow:auto; padding:14px 18px; }
+  .msg { max-width:86%; padding:8px 12px; border-radius:14px; line-height:1.4; }
+  .msg.agent { background:#f4f1ea; align-self:flex-start; border-bottom-left-radius:4px; }
+  .msg.caller { background:var(--ink); color:#fff; align-self:flex-end; border-bottom-right-radius:4px; }
+  .msg small { display:block; font-size:10px; opacity:.6; margin-top:2px; }
+  .callhead { display:flex; align-items:center; gap:8px; flex-wrap:wrap; width:100%; }
+  .typing { align-self:flex-start; color:var(--muted); font-size:12px; }
+
+  .row { display:flex; gap:12px; align-items:flex-start; padding:10px 0; border-top:1px solid var(--line); }
+  .row:first-child { border-top:0; }
+  .row .grow { flex:1; min-width:0; }
+  .when { color:var(--muted); font-size:12px; white-space:nowrap; }
+  .ico { width:28px; height:28px; border-radius:8px; display:grid; place-items:center; font-size:14px; flex:none; background:#f4f1ea; }
+  .ico.ok { background:var(--ok-soft); } .ico.call { background:var(--warn-soft); } .ico.msg { background:var(--blue-soft); }
+  .new { animation: flash 2.4s ease-out; }
+  @keyframes flash { from { background:var(--accent-soft); } to { background:transparent; } }
+  .appt.new { animation: pop 2.4s ease-out; }
+  @keyframes pop { from { box-shadow:0 0 0 4px var(--accent); } to { box-shadow:0 0 0 0 transparent; } }
+  .older summary { cursor:pointer; color:var(--ink2); font-size:12px; padding:10px 18px; border-top:1px solid var(--line); }
+  .older .row summary { padding:0; border:0; }
+
+  @media (max-width: 1100px) { .kpis { grid-template-columns:repeat(2, 1fr); } .grid { grid-template-columns:1fr; } }
+  @media (max-width: 640px) { .top { flex-wrap:wrap; padding:12px 16px; } .callme { margin-left:0; width:100%; flex-wrap:wrap; } .callme input { flex:1; } main { padding:16px; } }
 </style>
 </head>
 <body>
-<header><h1>{{BUSINESS}}</h1><span class="live" id="status">● live</span>
+<div class="top">
+  <div class="brand"><div class="mark">S</div><div><b>{{BUSINESS}}</b><span>Swagat AI receptionist</span></div></div>
+  <span class="pill" id="status"><span class="dot"></span>Online</span>
   <form id="callme" class="callme">
     <input id="callto" type="tel" value="{{OWNER_PHONE}}" placeholder="+919876543210" aria-label="Phone number to call">
-    <button type="submit">📞 Call me</button><span id="callmsg"></span>
+    <button class="btn" type="submit">📞 Call me</button>
+    <span id="callmsg"></span>
   </form>
-</header>
+</div>
+
 <main>
-  <div style="display:grid; gap:20px">
-    <section><h2>Bookings</h2><div id="bookings" class="empty">No bookings yet.</div></section>
-    <section><h2>Waitlist auto-fill</h2><div id="offers" class="empty">When a booking is cancelled, Swagat phones the waitlist here.</div>
-      <div id="waitlist" class="empty" style="margin-top:12px"></div></section>
-    <section><h2>Messages for you</h2><div id="messages" class="empty">No messages yet.</div></section>
+  <section class="kpis">
+    <div class="kpi hero"><div class="label">Booked by Swagat today</div><div class="value" id="k-rev">₹0</div><div class="sub" id="k-rev-sub">0 bookings</div></div>
+    <div class="kpi"><div class="label">Calls answered</div><div class="value" id="k-calls">0</div><div class="sub" id="k-calls-sub">today</div></div>
+    <div class="kpi"><div class="label">Rescued by waitlist</div><div class="value" id="k-rescued">₹0</div><div class="sub" id="k-rescued-sub">cancelled slots refilled</div></div>
+    <div class="kpi"><div class="label">On the waitlist</div><div class="value" id="k-wait">0</div><div class="sub">called back automatically</div></div>
+    <div class="kpi"><div class="label">English / Hindi</div><div class="value" id="k-lang">–</div><div class="sub">calls by language</div></div>
+  </section>
+
+  <div class="grid">
+    <div class="col">
+      <section class="card">
+        <header><h2>Schedule</h2><div class="tabs" id="tabs"></div></header>
+        <div class="body" id="schedule"><div class="empty">Loading…</div></div>
+      </section>
+      <section class="card">
+        <header><h2>Waitlist auto-fill</h2><span class="hint">Swagat phones these customers when a slot frees up</span></header>
+        <div class="body" id="waitlist"></div>
+      </section>
+    </div>
+    <div class="col">
+      <section class="card">
+        <header><div class="callhead" id="callhead"><h2>Live call</h2></div></header>
+        <div class="chat" id="chat"><div class="empty">No calls yet. Press “Call me” to try Swagat.</div></div>
+        <details class="older" id="older" style="display:none"><summary>Earlier calls</summary><div class="body" id="oldcalls"></div></details>
+      </section>
+      <section class="card">
+        <header><h2>Activity</h2></header>
+        <div class="body" id="activity"><div class="empty">Nothing yet.</div></div>
+      </section>
+      <section class="card">
+        <header><h2>Messages for you</h2></header>
+        <div class="body" id="messages"><div class="empty">No messages.</div></div>
+      </section>
+    </div>
   </div>
-  <section><h2>Recent calls</h2><div id="calls" class="empty">No calls yet.</div></section>
 </main>
+
 <script>
 const token = new URLSearchParams(location.search).get("token") || "";
-const seen = new Set(); let first = true;
+const q = s => document.getElementById(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const when = iso => new Date(iso).toLocaleString("en-IN", {weekday:"short", day:"numeric", month:"short", hour:"numeric", minute:"2-digit"});
-function mark(key) { const fresh = !first && !seen.has(key); seen.add(key); return fresh ? "new" : ""; }
+const rupees = n => "₹" + Number(n || 0).toLocaleString("en-IN");
+const dt = iso => new Date(iso.length === 10 ? iso + "T00:00" : iso);
+const time = iso => dt(iso).toLocaleTimeString("en-IN", {hour:"numeric", minute:"2-digit"});
+const addDays = (ymd, n) => { const d = dt(ymd); d.setDate(d.getDate() + n);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; };
+const dayLabel = (iso, today) => { const d = iso.slice(0, 10); if (d === today) return "Today"; if (d === addDays(today, 1)) return "Tomorrow";
+  return dt(d).toLocaleDateString("en-IN", {weekday:"short", day:"numeric", month:"short"}); };
+let serverOffset = 0;  // the server clock is in the salon's time zone; compare against it, not the viewer's clock
+const ago = iso => { const s = (Date.now() + serverOffset - dt(iso)) / 1000; if (s < 45) return "just now"; if (s < 3600) return Math.round(s / 60) + " min ago";
+  if (s < 86400) return Math.round(s / 3600) + " h ago"; return dt(iso).toLocaleDateString("en-IN", {day:"numeric", month:"short"}); };
+const seen = new Set(); let first = true; let selected = null; let state = null; let lastChat = "";
+const fresh = key => { const f = !first && !seen.has(key); seen.add(key); return f ? "new" : ""; };
+const langBadge = l => l === "hindi" ? '<span class="badge hi">हिंदी</span>' : l ? '<span class="badge">EN</span>' : "";
+
+function kpis(d) {
+  const today = d.now.slice(0, 10);
+  const madeToday = d.bookings.filter(b => b.created_at.slice(0, 10) === today && b.status === "booked");
+  const rescued = d.offers.filter(o => o.status === "accepted");
+  const rescuedRefs = new Set(rescued.map(o => o.booking_ref));
+  const callsToday = d.calls.filter(c => c.started_at.slice(0, 10) === today);
+  const hi = d.calls.filter(c => c.language === "hindi").length, en = d.calls.length - hi;
+  q("k-rev").textContent = rupees(madeToday.reduce((s, b) => s + (d.prices[b.service] || 0), 0));
+  q("k-rev-sub").textContent = madeToday.length + (madeToday.length === 1 ? " booking" : " bookings");
+  q("k-calls").textContent = callsToday.length;
+  q("k-calls-sub").textContent = callsToday.some(c => !c.ended_at) ? "a call is live now" : "today, day and night";
+  q("k-rescued").textContent = rupees(d.bookings.filter(b => rescuedRefs.has(b.ref)).reduce((s, b) => s + (d.prices[b.service] || 0), 0));
+  q("k-rescued-sub").textContent = rescued.length + (rescued.length === 1 ? " cancelled slot refilled" : " cancelled slots refilled");
+  q("k-wait").textContent = d.waitlist.filter(w => w.status === "waiting").length;
+  q("k-lang").textContent = d.calls.length ? `${en} / ${hi}` : "–";
+  return rescuedRefs;
+}
+
+function schedule(d, rescuedRefs) {
+  const today = d.now.slice(0, 10);
+  if (!selected) {
+    const next = d.bookings.find(b => b.status === "booked");
+    selected = next ? next.start.slice(0, 10) : today;
+  }
+  q("tabs").innerHTML = d.days.map(x => `<button class="tab ${x.date === selected ? "on" : ""}" data-day="${x.date}">${esc(dayLabel(x.date, today))}</button>`).join("");
+  const day = d.days.find(x => x.date === selected) || d.days[0];
+  if (!day.open) { q("schedule").innerHTML = '<div class="closed">Closed this day.</div>'; return; }
+  const [oh, om] = day.open.split(":").map(Number), [ch, cm] = day.close.split(":").map(Number);
+  const startMin = oh * 60 + om, endMin = ch * 60 + cm, PX = 1.6;  // pixels per minute
+  const items = d.bookings.filter(b => b.start.slice(0, 10) === selected)
+    .map(b => { const t = dt(b.start); return {...b, s: t.getHours() * 60 + t.getMinutes()}; })
+    .sort((a, b) => a.s - b.s || (a.status === "booked" ? -1 : 1));
+  // Active bookings fill the real chairs; cancelled ones sit in a ghost lane on the right.
+  const lanes = [], hasCancelled = items.some(i => i.status !== "booked");
+  items.forEach(it => {
+    if (it.status !== "booked") { it.lane = d.capacity; return; }
+    let l = lanes.findIndex(end => end <= it.s); if (l === -1) { l = lanes.length; lanes.push(0); }
+    lanes[l] = it.s + it.minutes; it.lane = l;
+  });
+  const nLanes = Math.max(d.capacity, lanes.length) + (hasCancelled ? 1 : 0);
+  let html = items.length ? "" : '<div class="empty" style="padding:4px 0 10px">No bookings this day yet.</div>';
+  html += `<div class="sched" style="height:${(endMin - startMin) * PX + 10}px">`;
+  for (let m = Math.ceil(startMin / 60) * 60; m <= endMin; m += 60) {
+    const h = m / 60, label = (h % 12 || 12) + (h < 12 ? " am" : " pm");
+    html += `<div class="hour" style="top:${(m - startMin) * PX}px"><span>${label}</span></div>`;
+  }
+  const now = dt(d.now), nowMin = now.getHours() * 60 + now.getMinutes();
+  if (selected === today && nowMin > startMin && nowMin < endMin) html += `<div class="nowline" style="top:${(nowMin - startMin) * PX}px"></div>`;
+  items.forEach(it => {
+    const cls = it.status !== "booked" ? "cancelled" : rescuedRefs.has(it.ref) ? "rescued" : "booked";
+    const w = 100 / nLanes, h = Math.max(it.minutes * PX - 4, 22), compact = h < 52;
+    const tag = cls === "rescued" ? ' <span class="badge ok">refilled from waitlist</span>' : cls === "cancelled" ? ' <span class="badge">cancelled</span>' : "";
+    const meta = `${time(it.start)} · ${esc(it.service)} · ${rupees(d.prices[it.service])} · #${esc(it.ref)}`;
+    html += `<div class="appt ${cls} ${compact ? "compact" : ""} ${fresh("b" + it.ref + it.status)}" style="top:${(it.s - startMin) * PX + 2}px;height:${h}px;left:calc(${it.lane * w}% + 4px);width:calc(${w}% - 8px)">
+      <div class="txt"><b>${esc(it.customer_name)}</b> ${langBadge(it.language)}${tag}${compact ? ` <span class="meta">${meta}</span>` : `<div class="meta">${meta}</div>`}</div>
+      ${it.status === "booked" ? `<button class="btn ghost act" data-cancel="${esc(it.ref)}">Cancel</button>` : ""}</div>`;
+  });
+  q("schedule").innerHTML = html + "</div>";
+}
+
+function liveCall(d) {
+  const c = d.calls[0];
+  if (!c) return;
+  const live = !c.ended_at;
+  q("callhead").innerHTML = `<h2>${live ? "Live call" : "Last call"}</h2>
+    ${live ? '<span class="pill live"><span class="dot"></span>On the line</span>' : `<span class="badge">${esc(c.outcome || "completed")}</span>`}
+    ${langBadge(c.language)}<span class="when" style="margin-left:auto">${esc(c.phone)} · ${ago(c.started_at)}</span>`;
+  const key = c.call_sid + c.transcript.length + live;
+  if (key !== lastChat) {
+    lastChat = key;
+    const chat = q("chat");
+    const bubbles = c.transcript.map(t => `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}<small>${t.role === "caller" ? "Caller" : "Swagat"} · ${time(t.at)}</small></div>`).join("");
+    const typing = live && c.transcript.length && c.transcript[c.transcript.length - 1].role === "caller" ? '<div class="typing">Swagat is replying…</div>' : "";
+    chat.innerHTML = bubbles + typing || '<div class="empty">Connecting…</div>';
+    chat.scrollTop = chat.scrollHeight;
+  }
+  const older = d.calls.slice(1);
+  q("older").style.display = older.length ? "" : "none";
+  q("oldcalls").innerHTML = older.map(o => `<details class="row"><summary class="grow">${esc(o.phone)} · ${esc(o.outcome || "completed")} ${langBadge(o.language)} <span class="when">· ${ago(o.started_at)}</span></summary>
+    <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">${o.transcript.map(t => `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}</div>`).join("")}</div></details>`).join("");
+}
+
+function waitlist(d) {
+  const label = {calling:["📞","call","Calling now…"], accepted:["✅","ok","Took the slot"], declined:["✋","","Said no"],
+                 no_answer:["📵","","No answer, trying the next person"], no_decision:["☎️","","Hung up"], taken:["⏱","","Slot already taken"], failed:["⚠️","","Call failed"]};
+  const today = d.now.slice(0, 10);
+  const offers = d.offers.map(o => { const [i, c, t] = label[o.status] || ["•", "", o.status];
+    return `<div class="row ${fresh("o" + o.id + o.status)}"><div class="ico ${c}">${i}</div><div class="grow"><b>${esc(o.customer_name)}</b> · ${esc(t)}
+      <div class="when">${esc(o.service)} · ${dayLabel(o.slot_start, today)} ${time(o.slot_start)}${o.booking_ref ? " · booked #" + esc(o.booking_ref) : ""}</div></div>
+      <div class="when">${ago(o.updated_at)}</div></div>`; }).join("");
+  const waiting = d.waitlist.filter(w => w.status === "waiting").map(w =>
+    `<div class="row ${fresh("w" + w.id)}"><div class="ico">⏳</div><div class="grow"><b>${esc(w.customer_name)}</b> is waiting ${langBadge(w.language)}
+      <div class="when">${esc(w.service)} · ${dayLabel(w.day, today)}${w.earliest || w.latest ? " · " + esc(w.earliest || "open") + "–" + esc(w.latest || "close") : " · any time"}</div></div>
+      <div class="when">${esc(w.phone)}</div></div>`).join("");
+  q("waitlist").innerHTML = (offers || waiting) ? offers + waiting
+    : '<div class="empty">Nobody waiting. When a time is full, Swagat offers callers the waitlist and calls them back automatically.</div>';
+}
+
+function activity(d) {
+  const today = d.now.slice(0, 10), ev = [];
+  d.bookings.forEach(b => {
+    ev.push({at: b.created_at, ico: "📅", cls: "ok", text: `<b>${esc(b.customer_name)}</b> booked ${esc(b.service)}, ${dayLabel(b.start, today)} ${time(b.start)}`});
+    if (b.cancelled_at) ev.push({at: b.cancelled_at, ico: "✖", cls: "", text: `<b>${esc(b.customer_name)}</b> cancelled the ${time(b.start)} ${esc(b.service)}`});
+  });
+  d.offers.forEach(o => ev.push({at: o.created_at, ico: "📞", cls: "call", text: `Swagat called <b>${esc(o.customer_name)}</b> about the freed ${time(o.slot_start)} slot`}));
+  d.messages.forEach(m => ev.push({at: m.created_at, ico: "✉️", cls: "msg", text: `Message from <b>${esc(m.caller_name)}</b>`}));
+  d.waitlist.forEach(w => ev.push({at: w.created_at, ico: "⏳", cls: "", text: `<b>${esc(w.customer_name)}</b> joined the waitlist`}));
+  ev.sort((a, b) => b.at.localeCompare(a.at));
+  q("activity").innerHTML = ev.length ? ev.slice(0, 10).map(e => `<div class="row"><div class="ico ${e.cls}">${e.ico}</div><div class="grow">${e.text}</div><div class="when">${ago(e.at)}</div></div>`).join("")
+    : '<div class="empty">Nothing yet.</div>';
+}
+
+function messages(d) {
+  q("messages").innerHTML = d.messages.length ? d.messages.map(m => `<div class="row ${fresh("m" + m.id)}"><div class="ico msg">✉️</div><div class="grow"><b>${esc(m.caller_name)}</b>
+    ${m.urgent ? '<span class="badge warn">urgent</span>' : ""}<div>${esc(m.message)}</div><div class="when">${esc(m.phone)}</div></div><div class="when">${ago(m.created_at)}</div></div>`).join("")
+    : '<div class="empty">No messages.</div>';
+}
 
 async function refresh() {
   try {
     const r = await fetch("/api/state?token=" + encodeURIComponent(token));
     if (!r.ok) throw new Error(r.status);
-    const d = await r.json();
-    document.getElementById("status").textContent = "● live";
-
-    document.getElementById("bookings").innerHTML = d.bookings.length ? `<table>
-      <tr><th>When</th><th>Name</th><th>Service</th><th>Ref</th><th>Lang</th><th></th></tr>
-      ${d.bookings.map(b => `<tr class="${b.status === "cancelled" ? "cancelled" : ""} ${mark("b" + b.ref + b.status)}">
-        <td>${when(b.start)}</td><td>${esc(b.customer_name)}<br><small>${esc(b.phone)}</small></td>
-        <td>${esc(b.service)}</td><td>${esc(b.ref)}</td><td><span class="tag">${esc(b.language || "")}</span></td>
-        <td>${b.status === "booked" ? `<button class="mini" data-cancel="${esc(b.ref)}">Cancel</button>` : ""}</td></tr>`).join("")}
-    </table>` : "No bookings yet.";
-
-    const label = {calling: "📞 calling…", accepted: "✅ took the slot", declined: "declined", no_answer: "no answer",
-                   no_decision: "hung up", taken: "slot already taken", failed: "call failed"};
-    document.getElementById("offers").innerHTML = d.offers.length ? `<table>
-      ${d.offers.map(o => `<tr class="${mark("o" + o.id + o.status)}"><td>${when(o.slot_start)}</td>
-        <td><b>${esc(o.customer_name)}</b> <small>${esc(o.phone)}</small><br>${esc(o.service)}</td>
-        <td><span class="tag ${o.status === "accepted" ? "" : o.status === "calling" ? "urgent" : ""}">${label[o.status] || esc(o.status)}</span></td></tr>`).join("")}
-    </table>` : "When a booking is cancelled, Swagat phones the waitlist here.";
-    const waiting = d.waitlist.filter(w => w.status === "waiting");
-    document.getElementById("waitlist").innerHTML = waiting.length ? `<small><b>Waiting:</b> ` +
-      waiting.map(w => `${esc(w.customer_name)} (${esc(w.service)}, ${esc(w.day)}${w.earliest || w.latest ? ", " + esc(w.earliest || "open") + "–" + esc(w.latest || "close") : ""})`).join(" · ") + `</small>` : "";
-
-    document.getElementById("messages").innerHTML = d.messages.length ? `<table>
-      ${d.messages.map(m => `<tr class="${mark("m" + m.id)}"><td>${when(m.created_at)}</td>
-        <td><b>${esc(m.caller_name)}</b> <small>${esc(m.phone)}</small> ${m.urgent ? '<span class="tag urgent">urgent</span>' : ""}<br>${esc(m.message)}</td></tr>`).join("")}
-    </table>` : "No messages yet.";
-
-    document.getElementById("calls").innerHTML = d.calls.length ? d.calls.map((c, i) => `
-      <details class="call ${mark("c" + c.call_sid)}" ${i === 0 ? "open" : ""}>
-        <summary>${when(c.started_at)} · ${esc(c.phone)} · ${c.ended_at ? esc(c.outcome || "completed") : '<span class="tag">on call</span>'}
-          ${c.language ? `<span class="tag">${esc(c.language)}</span>` : ""}</summary>
-        ${c.transcript.map(t => `<div class="turn"><b>${t.role === "caller" ? "Caller" : "Swagat"}</b>${esc(t.text)}</div>`).join("")}
-      </details>`).join("") : "No calls yet.";
+    state = await r.json();
+    serverOffset = dt(state.now) - Date.now();
+    const rescued = kpis(state);
+    schedule(state, rescued); liveCall(state); waitlist(state); activity(state); messages(state);
+    q("status").className = "pill"; q("status").innerHTML = '<span class="dot"></span>Online';
     first = false;
   } catch (e) {
-    document.getElementById("status").textContent = "○ reconnecting…";
+    q("status").className = "pill off"; q("status").innerHTML = '<span class="dot"></span>Reconnecting…';
   }
 }
+
 document.addEventListener("click", async (e) => {
-  const ref = e.target.dataset && e.target.dataset.cancel;
-  if (!ref || !confirm("Cancel booking " + ref + "? Swagat will offer the slot to the waitlist.")) return;
-  e.target.disabled = true;
+  const t = e.target.closest("[data-day],[data-cancel]");
+  if (!t) return;
+  if (t.dataset.day) { selected = t.dataset.day; if (state) schedule(state, kpis(state)); return; }
+  const ref = t.dataset.cancel;
+  if (!confirm("Cancel booking #" + ref + "?\n\nSwagat will phone the waitlist to fill the slot.")) return;
+  t.disabled = true;
   await fetch(`/api/bookings/${encodeURIComponent(ref)}/cancel?token=` + encodeURIComponent(token), {method: "POST"});
   refresh();
 });
-document.getElementById("callme").addEventListener("submit", async (e) => {
+
+q("callme").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const btn = e.target.querySelector("button"), msg = document.getElementById("callmsg");
+  const btn = e.target.querySelector("button"), msg = q("callmsg");
   btn.disabled = true; msg.textContent = "Calling…";
   try {
     const r = await fetch("/api/call-me?token=" + encodeURIComponent(token), {
       method: "POST", headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({to: document.getElementById("callto").value.trim()})
+      body: JSON.stringify({to: q("callto").value.trim()})
     });
     const d = await r.json();
     msg.textContent = r.ok ? "Your phone will ring in a few seconds." : (d.detail || "Could not place the call.");
   } catch (err) { msg.textContent = "Could not reach the server."; }
   setTimeout(() => { btn.disabled = false; }, 8000);
 });
-refresh(); setInterval(refresh, 3000);
+
+refresh(); setInterval(refresh, 2000);
 </script>
 </body>
 </html>

@@ -14,7 +14,7 @@ from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconn
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from .agent import Agent, gemini_generate
-from .config import Settings, load_business
+from .config import DAYS, Settings, load_business
 from .notify import Notifier
 from .scheduling import now_local
 from .store import Store
@@ -33,6 +33,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
     store = Store(settings.db_path, tz=biz.tz)
     notifier = Notifier(settings)
     waitlister = Waitlister(biz, settings, store, notifier, dialer=dialer)
+    greetings: dict[str, str] = {}  # CallSid -> welcome greeting, so it shows in the transcript
 
     if generate is None:
         from google import genai
@@ -84,6 +85,10 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         else:
             greeting = (f"Namaste! Thanks for calling {biz.name}. You can talk to me in English or Hindi. "
                         f"How can I help you today?")
+        if form.get("CallSid"):
+            greetings[form["CallSid"]] = greeting
+            while len(greetings) > 200:  # forget greetings of calls that never connected
+                greetings.pop(next(iter(greetings)))
         s = settings
         lang_code = LANGS[language]
         first_voice = s.hindi_voice if language == "hindi" else s.english_voice
@@ -197,6 +202,8 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                             ctx.language = "hindi"
                     agent = Agent(ctx, generate, settings.gemini_model)
                     store.start_call(ctx.call_sid, caller)
+                    if ctx.call_sid in greetings:
+                        store.append_turn(ctx.call_sid, "agent", greetings.pop(ctx.call_sid))
                     log.info("Call %s from %s", ctx.call_sid, caller)
                 elif kind == "prompt" and ctx and agent:
                     text = (message.get("voicePrompt") or "").strip()
@@ -264,9 +271,20 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
     @app.get("/api/state")
     async def state(request: Request) -> JSONResponse:
         check_token(request)
-        today = now_local(biz).replace(hour=0, minute=0)
+        now = now_local(biz)
+        today = now.replace(hour=0, minute=0)
+        days = []
+        for i in range(7):
+            d = (today + timedelta(days=i)).date()
+            h = biz.hours.get(DAYS[d.weekday()])
+            days.append({"date": d.isoformat(), "open": h[0].strftime("%H:%M") if h else None,
+                         "close": h[1].strftime("%H:%M") if h else None})
         return JSONResponse({
             "business": biz.name,
+            "now": now.isoformat(),
+            "capacity": biz.capacity,
+            "prices": {sv.name: sv.price for sv in biz.services},
+            "days": days,
             "bookings": store.all_bookings(today - timedelta(days=1)),
             "messages": store.recent_messages(),
             "calls": store.recent_calls(),

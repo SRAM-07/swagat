@@ -82,6 +82,10 @@ class Store:
         self._lock = threading.RLock()
         with self._lock:
             self._conn.executescript(SCHEMA)
+            try:  # added after the first release
+                self._conn.execute("ALTER TABLE bookings ADD COLUMN cancelled_at TEXT")
+            except sqlite3.OperationalError:
+                pass
 
     @contextmanager
     def _tx(self):
@@ -149,7 +153,8 @@ class Store:
 
     def cancel_booking(self, ref: str) -> bool:
         with self._tx() as conn:
-            cur = conn.execute("UPDATE bookings SET status='cancelled' WHERE ref=? AND status='booked'", (ref,))
+            cur = conn.execute("UPDATE bookings SET status='cancelled', cancelled_at=? WHERE ref=? AND status='booked'",
+                               (self._now(), ref))
             return cur.rowcount == 1
 
     def all_bookings(self, since: datetime) -> list[dict]:
