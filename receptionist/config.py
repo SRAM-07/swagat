@@ -128,6 +128,9 @@ class Settings:
     # Speech recognition: Twilio recommends Deepgram nova-3 for en-IN and hi-IN.
     transcription_provider: str = field(default_factory=lambda: os.getenv("TRANSCRIPTION_PROVIDER", "Deepgram"))
     speech_model: str = field(default_factory=lambda: os.getenv("SPEECH_MODEL", "nova-3-general"))
+    # "multi" lets Deepgram nova-3 understand Hindi, English and Hinglish in the same sentence,
+    # so a caller can switch language at any moment. Set it empty to listen in one language at a time.
+    transcription_language: str = field(default_factory=lambda: os.getenv("TRANSCRIPTION_LANGUAGE", "multi"))
 
     @property
     def ws_url(self) -> str:

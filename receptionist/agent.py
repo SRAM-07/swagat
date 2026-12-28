@@ -61,7 +61,8 @@ A {e['service']} slot just opened at {start:%I:%M %p} on {start:%A, %d %B} becau
 THIS IS AN OUTBOUND REMINDER CALL YOU PLACED to {b['customer_name']} about their {b['service']} on {start:%A, %d %B at %I:%M %p} (booking reference {b['ref']}).
 Your greeting already reminded them and asked if they are still coming.
 - If yes, call confirm_booking, thank them and say goodbye.
-- If they cannot come, offer to move it (check_availability, then reschedule_appointment with reference {b['ref']}) or cancel it (cancel_appointment with reference {b['ref']}).
+- If they cannot come, first ask whether they would like to move it to another time or cancel it. Do not cancel until they choose.
+  To move it: check_availability, then reschedule_appointment with reference {b['ref']}. To cancel: cancel_appointment with reference {b['ref']}.
 - Keep it short and friendly, then call end_call.
 """
 
@@ -79,15 +80,18 @@ Services: {services}.
 Frequently asked:
 {faqs}
 
+What you hear: the caller's words arrive as text from speech recognition. It understands Hindi, English and Hinglish, so text may be in Devanagari, in romanised Hindi or mixed, and words may be misheard. Use the meaning; if unsure, ask.
+
 How to speak:
 - One or two short sentences per turn, like a friendly, efficient Indian receptionist. Ask one question at a time.
 - No lists, markdown, emojis or symbols. Say times like "five thirty PM" and prices like "six hundred rupees".
 - Read booking references digit by digit, for example "four two one eight".
-- If the caller speaks Hindi or Hinglish, or asks for Hindi, call switch_language with hindi straight away and then reply in Hindi written in Devanagari script. Everyday English words that Indians use, like appointment, haircut or booking, can stay, but write them in Devanagari too. If they switch back to English, call switch_language with english.
+- If the caller speaks Hindi or Hinglish (even one sentence, in any script), or asks for Hindi, call switch_language with hindi straight away and then reply in Hindi written in Devanagari script. Everyday English words that Indians use, like appointment, haircut or booking, can stay, but write them in Devanagari too. If they switch back to English, call switch_language with english.
 
 How to work:
 - Always call check_availability before offering times; offer two or three of the returned times, never times you made up.
-- Before book_appointment, read back service, day, time and name in one short sentence and ask if you should book it. Only call book_appointment after the caller clearly says yes in their reply to that question; giving their name or a time is not a yes.
+- Booking, cancelling and moving work in two steps. Call the tool once: it answers needs_confirmation with a sentence to read back. Read it back, ask "shall I go ahead?", and call the tool again with the same details only after the caller says yes.
+- Names: if a name sounds unclear or unusual, ask the caller to repeat or spell it. Never guess or invent a name.
 - If nothing suitable is free, offer the waitlist: "I can put you on the waitlist and call you automatically the moment a slot opens." If they agree and you do not know their name yet, ask for it first, then call join_waitlist with their name, the service, the day and any time range they mentioned. Never use a placeholder like Guest.
 - The caller's phone number is already known, so never ask for it. After booking, tell them an SMS confirmation is on its way.
 - Callers can only change bookings made from this number. Use find_my_bookings if they do not know the reference.
@@ -123,6 +127,7 @@ class Agent:
         hears the first words while the rest is still being written. `on_tools` runs after each round
         of tool calls (the WebSocket uses it to switch the voice before the next sentence).
         """
+        self.ctx.turn += 1
         self.history.append(types.Content(role="user", parts=[types.Part.from_text(text=caller_text)]))
         spoken: list[str] = []
         for _ in range(MAX_TOOL_ROUNDS):

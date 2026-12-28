@@ -114,6 +114,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                 greetings.pop(next(iter(greetings)))
         s = settings
         lang_code = LANGS[language]
+        stt_lang = f" transcriptionLanguage={quoteattr(s.transcription_language)}" if s.transcription_language else ""
         # Help speech recognition with the words this business hears all day.
         hints = ",".join([biz.name, "haircut", "appointment", "booking", "waitlist", "cancel", "reschedule"]
                          + [sv.name.split(" (")[0] for sv in biz.services])
@@ -123,7 +124,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
   <Connect action={quoteattr(f"https://{s.public_host}/handoff")}>
     <ConversationRelay url={quoteattr(s.ws_url)} welcomeGreeting={quoteattr(greeting)}
         language="{lang_code}" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(first_voice)}
-        transcriptionProvider={quoteattr(s.transcription_provider)} speechModel={quoteattr(s.speech_model)}
+        transcriptionProvider={quoteattr(s.transcription_provider)} speechModel={quoteattr(s.speech_model)}{stt_lang}
         interruptible="any" dtmfDetection="true" hints={quoteattr(hints)}>{offer_param}
       <Language code="en-IN" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(s.english_voice)}
           transcriptionProvider={quoteattr(s.transcription_provider)} speechModel={quoteattr(s.speech_model)} />
@@ -222,7 +223,10 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             for a in ctx.pending:
                 if a["type"] == "language":
                     code = LANGS[a["language"]]
-                    await send({"type": "language", "ttsLanguage": code, "transcriptionLanguage": code})
+                    msg = {"type": "language", "ttsLanguage": code}
+                    if not settings.transcription_language:  # with "multi" we keep listening for both
+                        msg["transcriptionLanguage"] = code
+                    await send(msg)
                 else:
                     keep.append(a)
             ctx.pending = keep
@@ -265,7 +269,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                     outbound = str(message.get("direction", "")).startswith("outbound")
                     caller = message.get("to", "") if outbound else message.get("from", "")
                     ctx = CallContext(call_sid=message["callSid"], caller=caller, biz=biz, settings=settings,
-                                      store=store, notifier=notifier, waitlister=waitlister)
+                                      store=store, notifier=notifier, waitlister=waitlister, confirm_required=True)
                     offer_id = str((message.get("customParameters") or {}).get("offer", ""))
                     if offer_id.isdigit():
                         ctx.offer = waitlister.describe_offer(int(offer_id))

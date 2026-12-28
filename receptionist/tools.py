@@ -31,6 +31,10 @@ class CallContext:
     offer: dict | None = None           # set on outbound waitlist calls (see Waitlister.describe_offer)
     reminder: dict | None = None        # the booking, on outbound reminder calls
     language: str = "english"           # english | hindi
+    # On live calls, bookings, cancellations and moves need a read-back and a "yes" in a later turn.
+    confirm_required: bool = False
+    turn: int = 0                       # caller turns so far (the agent counts them)
+    proposed: dict = field(default_factory=dict)   # action key -> turn it was read back in
     # Actions for the WebSocket loop to carry out after the reply is spoken.
     pending: list[dict] = field(default_factory=list)
     outcome: str | None = None
@@ -79,6 +83,24 @@ def _public(b: dict, today: date) -> dict:
         "date": start.date().isoformat(),
         "time": start.strftime("%H:%M"),
     }
+
+
+def _confirmed(ctx: CallContext, key: tuple, read_back: str) -> dict | None:
+    """Return None if the caller already agreed to exactly this action; otherwise ask for a yes.
+
+    The first call for an action only records it and tells the model to read it back. The action
+    runs when the model calls again with the same details in a later turn, after the caller replied.
+    """
+    if not ctx.confirm_required:
+        return None
+    asked = ctx.proposed.get(key)
+    if asked is not None and asked < ctx.turn:
+        ctx.proposed.pop(key, None)
+        return None
+    ctx.proposed = {key: ctx.turn}  # only the latest proposal counts
+    return {"done": False, "needs_confirmation": True,
+            "instruction": f"Not done yet. Read this back and ask the caller to confirm: {read_back}. "
+                           "Call again with the same details only after they say yes; if they change anything, use the new details."}
 
 
 def _owns(ctx: CallContext, b: dict | None) -> bool:
@@ -149,8 +171,13 @@ def book_appointment(ctx: CallContext, customer_name: str, service: str, date: s
     reason = check_slot(biz, ctx.store, start, svc.minutes, now)
     if reason:
         return {"booked": False, "reason": reason}
+    name = customer_name.strip().title()
+    ask = _confirmed(ctx, ("book", name.lower(), svc.name, start.isoformat()),
+                     f"{svc.name} {_say_day(start.date(), now.date())} at {_say_time(start)} for {name}")
+    if ask:
+        return ask
     booking = ctx.store.create_booking(
-        customer_name=customer_name.strip().title(), phone=ctx.caller, service=svc.name, start=start,
+        customer_name=name, phone=ctx.caller, service=svc.name, start=start,
         minutes=svc.minutes, language=ctx.language, call_sid=ctx.call_sid,
         is_free=lambda: is_free(biz, ctx.store, start, svc.minutes),
     )
@@ -179,6 +206,11 @@ def cancel_appointment(ctx: CallContext, reference: str) -> dict:
     if not _owns(ctx, b):
         return {"cancelled": False, "reason": "no active booking with that reference for this phone number",
                 "bookings_for_this_number": [_public(x, now.date()) for x in ctx.store.upcoming_for_phone(ctx.caller, now)]}
+    start = datetime.fromisoformat(b["start"])
+    ask = _confirmed(ctx, ("cancel", b["ref"]),
+                     f"cancel the {b['service']} {_say_day(start.date(), now.date())} at {_say_time(start)}")
+    if ask:
+        return ask
     ctx.store.cancel_booking(b["ref"])
     ctx.outcome = "cancelled"
     if ctx.reminder and ctx.reminder["ref"] == b["ref"]:
@@ -196,12 +228,24 @@ def reschedule_appointment(ctx: CallContext, reference: str, new_date: str, new_
     old = ctx.store.get_booking(reference.strip())
     if not _owns(ctx, old):
         return {"rescheduled": False, "reason": "no active booking with that reference for this phone number"}
+    try:
+        new_start = datetime.combine(_parse_date(new_date, now.date()), _parse_time(new_time))
+    except ValueError as e:
+        return {"error": str(e)}
+    ask = _confirmed(ctx, ("move", old["ref"], new_start.isoformat()),
+                     f"move the {old['service']} to {_say_day(new_start.date(), now.date())} at {_say_time(new_start)}")
+    if ask:
+        return ask
     # Free the old slot first so moving within an overlapping window works, and restore it on failure.
     ctx.store.cancel_booking(old["ref"])
-    result = book_appointment(ctx, old["customer_name"], old["service"], new_date, new_time)
+    needs_yes, ctx.confirm_required = ctx.confirm_required, False  # the caller already agreed to the move
+    try:
+        result = book_appointment(ctx, old["customer_name"], old["service"], new_date, new_time)
+    finally:
+        ctx.confirm_required = needs_yes
     if not result.get("booked"):
         with ctx.store._tx() as conn:  # put the original booking back
-            conn.execute("UPDATE bookings SET status='booked' WHERE ref=?", (old["ref"],))
+            conn.execute("UPDATE bookings SET status='booked', cancelled_at=NULL WHERE ref=?", (old["ref"],))
         return {"rescheduled": False, "reason": result.get("reason") or result.get("error")}
     ctx.outcome = "rescheduled"
     if ctx.reminder and ctx.reminder["ref"] == old["ref"]:
