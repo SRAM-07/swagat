@@ -17,6 +17,7 @@ Most small shops in India miss calls while they are busy with a customer, and ma
 - **Knows returning callers.** Greets them by name and knows their upcoming bookings.
 - **Cancels and reschedules safely.** Callers can only change bookings made from their own number. A failed reschedule keeps the original booking.
 - **Takes messages and transfers.** Messages (with an urgent flag) go to the owner by SMS. If the caller insists on a person, the call is transferred to the owner's phone.
+- **Natural, fast voice.** Replies are streamed sentence by sentence from Gemini, so the caller hears the first words almost at once. One female voice (Google Chirp 3 HD "Kore") speaks both Indian English and Hindi, and Deepgram nova-3 handles speech recognition.
 - **Handles interruptions.** If the caller talks over it, it stops, and remembers only what the caller actually heard.
 - **Confirms by SMS** with the booking reference and address.
 - **Live dashboard** for the owner: bookings, messages and full call transcripts, updating every few seconds.
