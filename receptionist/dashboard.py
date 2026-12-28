@@ -98,8 +98,16 @@ PAGE = r"""<!DOCTYPE html>
   @keyframes flash { from { background:var(--accent-soft); } to { background:transparent; } }
   .appt.new { animation: pop 2.4s ease-out; }
   @keyframes pop { from { box-shadow:0 0 0 4px var(--accent); } to { box-shadow:0 0 0 0 transparent; } }
-  .older summary { cursor:pointer; color:var(--ink2); font-size:12px; padding:10px 18px; border-top:1px solid var(--line); }
-  .older .row summary { padding:0; border:0; }
+  .older > summary { cursor:pointer; color:var(--ink2); font-size:12px; padding:10px 18px; border-top:1px solid var(--line); }
+  .older > .body { padding-top:0; }
+  .oc { border-top:1px solid var(--line); }
+  .oc:first-child { border-top:0; }
+  .oc summary { display:flex; align-items:center; gap:8px; padding:10px 0; cursor:pointer; list-style:none; }
+  .oc summary::-webkit-details-marker { display:none; }
+  .oc .chev { color:var(--muted); transition:transform .15s; }
+  .oc[open] .chev { transform:rotate(90deg); }
+  .oc .grow { flex:1; min-width:0; }
+  .ocbody { display:flex; flex-direction:column; gap:8px; padding:2px 0 14px; }
 
   @media (max-width: 1100px) { .kpis { grid-template-columns:repeat(2, 1fr); } .grid { grid-template-columns:1fr; } }
   @media (max-width: 640px) { .top { flex-wrap:wrap; padding:12px 16px; } .callme { margin-left:0; width:100%; flex-wrap:wrap; } .callme input { flex:1; } main { padding:16px; } }
@@ -168,7 +176,8 @@ const dayLabel = (iso, today) => { const d = iso.slice(0, 10); if (d === today) 
 let serverOffset = 0;  // the server clock is in the salon's time zone; compare against it, not the viewer's clock
 const ago = iso => { const s = (Date.now() + serverOffset - dt(iso)) / 1000; if (s < 45) return "just now"; if (s < 3600) return Math.round(s / 60) + " min ago";
   if (s < 86400) return Math.round(s / 3600) + " h ago"; return dt(iso).toLocaleDateString("en-IN", {day:"numeric", month:"short"}); };
-const seen = new Set(); let first = true; let selected = null; let state = null; let lastChat = "";
+const seen = new Set(); let first = true; let selected = null; let state = null; let lastChat = "", lastOlder = "";
+const openCalls = new Set();
 const fresh = key => { const f = !first && !seen.has(key); seen.add(key); return f ? "new" : ""; };
 const langBadge = l => l === "hindi" ? '<span class="badge hi">हिंदी</span>' : l ? '<span class="badge">EN</span>' : "";
 
@@ -256,8 +265,16 @@ function liveCall(d) {
   }
   const older = d.calls.slice(1);
   q("older").style.display = older.length ? "" : "none";
-  q("oldcalls").innerHTML = older.map(o => `<details class="row"><summary class="grow">${esc(o.phone)} · ${esc(o.outcome || "completed")} ${langBadge(o.language)} <span class="when">· ${ago(o.started_at)}</span></summary>
-    <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">${o.transcript.map(t => `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}</div>`).join("")}</div></details>`).join("");
+  // Re-render only when something changed, and keep the calls the owner opened open.
+  const olderKey = older.map(o => o.call_sid + o.transcript.length + (o.ended_at || "")).join("|");
+  if (olderKey !== lastOlder) {
+    lastOlder = olderKey;
+    q("oldcalls").innerHTML = older.map(o => `<details class="oc" data-sid="${esc(o.call_sid)}" ${openCalls.has(o.call_sid) ? "open" : ""}>
+      <summary><span class="chev">▸</span><span class="grow"><b>${esc(o.phone)}</b> · ${esc(o.outcome || "completed")} ${langBadge(o.language)}</span>
+        <span class="when">${ago(o.started_at)} · ${o.transcript.length} lines</span></summary>
+      <div class="ocbody">${o.transcript.map(t => `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}<small>${t.role === "caller" ? "Caller" : "Swagat"} · ${time(t.at)}</small></div>`).join("")}</div>
+    </details>`).join("");
+  }
 }
 
 function waitlist(d) {
@@ -314,6 +331,11 @@ async function refresh() {
     q("status").className = "pill off"; q("status").innerHTML = '<span class="dot"></span>Reconnecting…';
   }
 }
+
+document.addEventListener("toggle", (e) => {
+  const sid = e.target.dataset && e.target.dataset.sid;
+  if (sid) e.target.open ? openCalls.add(sid) : openCalls.delete(sid);
+}, true);
 
 document.addEventListener("click", async (e) => {
   const t = e.target.closest("[data-day],[data-cancel],[data-remind]");
