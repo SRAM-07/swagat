@@ -290,7 +290,7 @@ def test_cancellation_calls_waitlist_and_fills_the_slot(settings, monkeypatch):
 
     reply = talk(PRIYA, "CAoffer", "yes!", {"to": PRIYA, "from": "+17312510297", "direction": "outbound-api",
                                              "customParameters": {"offer": str(offer_id)}})
-    assert reply == "One moment. Done, see you at six!"
+    assert reply.startswith("Done! Your Haircut (men) is booked for ") and "6 PM" in reply   # said without asking Gemini
     state = client.get("/api/state").json()
     live = [b for b in state["bookings"] if b["status"] == "booked"]
     assert len(live) == 1 and live[0]["customer_name"] == "Priya" and live[0]["start"].endswith("18:00:00")
@@ -941,7 +941,8 @@ def test_visitors_see_their_own_browser_ring_and_fill_the_slot(secured, monkeypa
         ws.send_text(json.dumps({"type": "setup", "callSid": "CAoffer", "from": "+17312510297", "to": to,
                                  "direction": "outbound-api", "customParameters": params}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "yes please", "last": True}))
-        assert "see you then" in said(ws)
+        reply = said(ws)
+        assert ("हो गया" in reply and "बजे" in reply) if language == "hindi" else "See you then" in reply
     done = client.get(f"/api/demo/{d['id']}").json()
     assert done["status"] == "accepted" and done["seconds"]["accepted"] >= done["seconds"]["answered"] >= 0
     assert [r["name"] for r in done["rows"] if r["refilled"]] == ["Priya"]
@@ -953,3 +954,30 @@ def test_demo_businesses_can_only_ring_browsers(settings):
     w = Waitlister(load_business(), settings, Store(":memory:"), Notifier(settings), biz_id="b00000001")
     with pytest.raises(ValueError):
         w._twilio_dialer("+919800000001", 1)
+
+
+def test_never_hangs_up_before_the_caller_hears_the_result(settings):
+    import asyncio
+    from datetime import timedelta
+    replies = iter([
+        model_turn(call("take_message", caller_name="Priya", message="Please call me")),
+        model_turn(call("end_call")),
+        model_turn(text("I've passed that on. Goodbye!"), call("end_call")),
+    ])
+
+    async def generate(contents, config):
+        return next(replies)
+
+    from receptionist.agent import Agent
+    from receptionist.tools import CallContext, hindi_when
+    ctx = CallContext(call_sid="CA1", caller=CALLER, biz=load_business(), settings=settings, store=Store(settings.db_path),
+                      notifier=Notifier(settings))
+    said_all = []
+
+    async def hear(t):
+        said_all.append(t)
+
+    answer = asyncio.run(Agent(ctx, generate, "m").respond("tell them to call me", on_text=hear))
+    assert "passed that on" in answer and [a["type"] for a in ctx.pending] == ["hangup"]
+    now = datetime(2026, 12, 28, 18, 30)
+    assert hindi_when(now + timedelta(days=1), now.date()) == "कल शाम 6 बजकर 30 मिनट"
