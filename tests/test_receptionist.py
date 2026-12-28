@@ -653,3 +653,13 @@ def test_sandbox_has_its_own_dashboard_and_never_promises_sms(settings):
     day = next_open_days(sb.biz, now_local(sb.biz).date() + timedelta(days=1))[0].isoformat()
     r = run_tool(ctx, "book_appointment", {"customer_name": "Ram", "service": "Cleaning", "date": day, "time": "10:00"})
     assert r["booked"] and r["sms_sent_to_caller"] is False
+
+
+def test_expired_sandbox_never_falls_back_to_the_real_business(settings):
+    async def never(contents, config):
+        raise AssertionError
+
+    client = TestClient(create_app(settings, generate=never, background=False))
+    twiml = client.post("/twiml?browser=1", data={"From": "client:web-00000001", "biz": "b12345678"}).text
+    assert "expired" in twiml and "<Hangup/>" in twiml and "Glow Studio" not in twiml and "ConversationRelay" not in twiml
+    assert client.get("/api/businesses/b12345678").status_code == 404
