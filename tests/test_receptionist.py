@@ -595,3 +595,30 @@ def test_real_setup_wires_gemini_into_the_builder(settings, monkeypatch):
     app = create_app(settings, background=False)
     page = TestClient(app).post("/api/businesses", json={"description": "x"})
     assert page.status_code == 400   # reached the builder (description too short), not "503 not configured"
+
+
+def test_busy_gemini_retries_then_falls_back(monkeypatch):
+    import asyncio as aio
+    from receptionist.agent import call_with_fallback
+
+    monkeypatch.setattr("receptionist.agent.asyncio.sleep", _no_sleep)
+
+    class Busy(Exception):
+        code = 503
+
+    tried = []
+
+    async def fn(model):
+        tried.append(model)
+        if model == "main":
+            raise Busy("This model is currently experiencing high demand")
+        return "ok from " + model
+
+    assert aio.run(call_with_fallback(["main", "backup"], fn)) == "ok from backup"
+    assert tried == ["main", "main", "backup"]
+
+    async def broken(model):
+        raise ValueError("bad request")       # not a busy error: fail straight away
+
+    with pytest.raises(ValueError):
+        aio.run(call_with_fallback(["main", "backup"], broken))
