@@ -287,13 +287,24 @@ $("build").addEventListener("click", async () => {
       <button class="talk" id="talkMine" type="button"><span class="mic">🎙️</span><span>Talk to ${esc(p.name)}</span></button>
       <a class="dashlink" href="/dashboard?biz=${encodeURIComponent(d.id)}" target="_blank" rel="noopener">Open ${esc(p.name)}'s owner dashboard ↗</a>
       <div class="note">Your receptionist has its own private calendar. Keep this link to see its bookings and calls.</div>`;
-    $("talkMine").addEventListener("click", () => {
+    let bizId = d.id;
+    $("talkMine").addEventListener("click", async () => {
       if (call) return;
+      // The server may have restarted since this card was made: rebuild the receptionist if it's gone.
+      const check = await fetch("/api/businesses/" + bizId);
+      if (check.status === 404) {
+        $("buildNote").textContent = "That receptionist had expired, so I'm setting it up again…";
+        const again = await fetch("/api/businesses", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({description: text})});
+        const fresh = await again.json();
+        if (!again.ok) { $("buildNote").textContent = fresh.detail || "Couldn't set it up again. Please press Create my receptionist."; return; }
+        bizId = fresh.id; $("buildNote").textContent = "";
+        const link = document.querySelector("#profile .dashlink"); if (link) link.href = "/dashboard?biz=" + encodeURIComponent(bizId);
+      }
       document.querySelector(".phone header").innerHTML = `<div class="mark" style="width:30px;height:30px;font-size:14px">${esc(p.name[0] || "S")}</div>
         <div><b>${esc(p.name)}</b><small>${esc(p.services.slice(0, 3).map(s => s.name + " ₹" + s.price).join(" · "))}</small></div><span class="state" id="state">Ready</span>`;
       $("chat").innerHTML = '<div class="placeholder">Connecting to your receptionist…</div>'; $("result").className = "result";
       window.scrollTo({top: 0, behavior: "smooth"});
-      start(d.id);
+      start(bizId);
     });
   } catch (e) { $("buildNote").textContent = e.message || String(e); }
   $("build").disabled = false; $("buildLabel").textContent = "Create my receptionist";

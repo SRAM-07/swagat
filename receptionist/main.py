@@ -112,6 +112,12 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                                 media_type="text/xml")
             greeting, language = offer_greeting(offer)
             offer_param = f'\n      <Parameter name="offer" value="{offer["id"]}" />'
+        elif form.get("biz") and not builder.get(form.get("biz")):
+            # A visitor-made receptionist that no longer exists (e.g. the server restarted): say so, don't
+            # quietly put the caller through to a different business.
+            return Response(content='<?xml version="1.0" encoding="UTF-8"?><Response><Say voice="Google.en-IN-Chirp3-HD-Kore">'
+                                    'Sorry, this demo receptionist has expired. Please create it again on the page and call back.'
+                                    '</Say><Hangup/></Response>', media_type="text/xml")
         elif builder.get(form.get("biz")):
             box = builder.get(form.get("biz"))
             greeting = (f"Namaste! Thanks for calling {box.biz.name}. I'm your new AI receptionist. "
@@ -520,6 +526,13 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         except Exception:  # noqa: BLE001
             log.exception("could not create a business")
             raise HTTPException(status_code=502, detail="Couldn't build it this time. Please try again.")
+        return JSONResponse({"id": box.id, "profile": box.profile})
+
+    @app.get("/api/businesses/{biz_id}")
+    async def get_business(biz_id: str) -> JSONResponse:
+        box = builder.get(biz_id)
+        if not box:
+            raise HTTPException(status_code=404, detail="This receptionist has expired.")
         return JSONResponse({"id": box.id, "profile": box.profile})
 
     # --- Owner controls for a live call ----------------------------------------------------
