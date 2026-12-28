@@ -486,7 +486,7 @@ def test_browser_tokens_are_rate_limited_and_scoped(settings):
     import jwt
     claims = jwt.decode(b.token()["token"], "secret", algorithms=["HS256"])
     voice = claims["grants"]["voice"]
-    assert voice["outgoing"]["application_sid"] == b._app_sid and not voice.get("incoming", {}).get("allow")
+    assert voice["outgoing"]["application_sid"] == b._app_sid and voice["incoming"]["allow"]  # so the waitlist can ring them back
 
 
 # --- create your own receptionist ----------------------------------------------------------------
@@ -713,3 +713,243 @@ def test_caller_hears_something_while_swagat_checks_the_calendar(settings, tmp_p
     import asyncio as aio
     aio.run(Agent(ctx, generate, "m").respond("haircut tomorrow?", on_text=on_text))
     assert heard[0].startswith("One moment") and "".join(heard).endswith("five and six PM.")
+
+
+# --- safety: who may connect, and what it may cost ---------------------------------------------
+
+@pytest.fixture
+def secured(settings):
+    settings.validate_signature = True
+    settings.twilio_account_sid, settings.twilio_auth_token = "AC" + "1" * 32, "secret"
+    settings.twilio_phone_number, settings.dashboard_token = "+17312510297", "owner"
+    return settings
+
+
+def signed(url, params=None):
+    from twilio.request_validator import RequestValidator
+    return {"X-Twilio-Signature": RequestValidator("secret").compute_signature(url, params or {})}
+
+
+async def _never(contents, config):
+    raise AssertionError("Gemini should not be called")
+
+
+def test_websocket_needs_twilios_signature_and_the_calls_own_key(secured):
+    import re
+    from starlette.websockets import WebSocketDisconnect
+
+    app = create_app(secured, generate=_never, background=False)
+    client = TestClient(app)
+    with pytest.raises(WebSocketDisconnect):          # no signature
+        with client.websocket_connect("/ws"):
+            pass
+    ok = signed("wss://example.test/ws")
+    fake = {"type": "setup", "callSid": "CAfake", "from": CALLER, "to": "+17312510297"}
+    for params in ({}, {"key": "guess"}):             # signed, but not for a call we answered
+        with client.websocket_connect("/ws", headers=ok) as ws:
+            ws.send_text(json.dumps({**fake, "customParameters": params}))
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_text()
+    assert app.state.store.recent_calls() == []
+
+    form = {"CallSid": "CAreal", "From": CALLER, "To": "+17312510297", "Direction": "inbound"}
+    xml = client.post("/twiml", data=form, headers=signed("https://example.test/twiml", form)).text
+    key = re.search(r'name="key" value="([^"]+)"', xml)[1]
+    with client.websocket_connect("/ws", headers=ok) as ws:
+        ws.send_text(json.dumps({**fake, "callSid": "CAreal", "customParameters": {"key": key}}))
+    assert [c["call_sid"] for c in app.state.store.recent_calls()] == ["CAreal"]
+    with client.websocket_connect("/ws", headers=ok) as ws:   # a key works once
+        ws.send_text(json.dumps({**fake, "callSid": "CAreal", "customParameters": {"key": key}}))
+        with pytest.raises(WebSocketDisconnect):
+            ws.receive_text()
+
+
+def test_dashboard_is_never_open_on_a_real_deployment(secured):
+    secured.dashboard_token = ""
+    client = TestClient(create_app(secured, generate=_never, background=False))
+    assert client.get("/api/state").status_code == 401
+    assert client.get("/dashboard").status_code == 401
+    secured.dashboard_token = "owner"
+    assert client.get("/api/state?token=wrong").status_code == 401
+    assert client.get("/api/state?token=owner").status_code == 200
+
+
+def test_people_who_hide_their_number_never_share_bookings(settings):
+    from receptionist.guard import caller_identity
+    a, b = caller_identity("+266696687", "CA1"), caller_identity("anonymous", "CA2")
+    assert a != b and caller_identity(CALLER, "CA3") == CALLER
+    biz, store = load_business(), Store(settings.db_path)
+    day = an_open_day(biz).isoformat()
+
+    def ctx_for(who, sid):
+        return CallContext(call_sid=sid, caller=who, biz=biz, settings=settings, store=store, notifier=Notifier(settings))
+
+    r = run_tool(ctx_for(a, "CA1"), "book_appointment", {"customer_name": "Asha", "service": "Facial", "date": day, "time": "12:00"})
+    assert r["booked"] and r["sms_sent_to_caller"] is False
+    assert run_tool(ctx_for(b, "CA2"), "cancel_appointment", {"reference": r["reference"]})["cancelled"] is False
+    # And we don't promise to call back a number we can't see.
+    assert run_tool(ctx_for(b, "CA2"), "join_waitlist", {"customer_name": "Ravi", "service": "Facial", "date": day})["joined"] is False
+
+
+def test_outbound_calls_and_texts_are_capped():
+    from receptionist.guard import DailyCap, OverLimit
+    cap = DailyCap("calls", total=3, each=2)
+    cap.use("+1"), cap.use("+1")
+    with pytest.raises(OverLimit):
+        cap.use("+1")
+    cap.use("+2")
+    with pytest.raises(OverLimit):
+        cap.use("+3")
+
+
+def test_rate_limits_ignore_a_made_up_forwarded_address(monkeypatch):
+    from receptionist.guard import client_ip
+    monkeypatch.delenv("RENDER", raising=False)
+    assert client_ip({"x-forwarded-for": "6.6.6.6, 1.2.3.4"}, "x") == "1.2.3.4"
+    assert client_ip({"cf-connecting-ip": "6.6.6.6"}, "9.9.9.9") == "9.9.9.9"
+    monkeypatch.setenv("RENDER", "true")
+    assert client_ip({"cf-connecting-ip": "1.2.3.4", "x-forwarded-for": "6.6.6.6"}, "x") == "1.2.3.4"
+
+
+def test_one_browser_token_cannot_place_endless_calls(settings):
+    settings.browser_calls_per_visitor = 2
+    client = TestClient(create_app(settings, generate=_never, background=False))
+    replies = [client.post("/twiml?browser=1", data={"From": "client:web-00000009", "CallSid": f"CA{i}"}).text for i in range(3)]
+    assert ["ConversationRelay" in r for r in replies] == [True, True, False]
+
+
+def test_one_caller_cannot_fill_the_calendar_and_names_are_cleaned(ctx):
+    from receptionist.tools import MAX_UPCOMING_PER_CALLER
+    day = an_open_day(ctx.biz).isoformat()
+    made = [run_tool(ctx, "book_appointment", {"customer_name": "Asha <b>http://x.co/1", "service": "Beard trim", "date": day,
+                                               "time": f"{11 + i}:00"}) for i in range(MAX_UPCOMING_PER_CALLER + 1)]
+    assert [m["booked"] for m in made] == [True] * MAX_UPCOMING_PER_CALLER + [False]
+    assert "/" not in made[0]["name"] and "<" not in made[0]["name"] and len(made[0]["name"]) <= 40
+    from receptionist.tools import clean_name
+    assert clean_name("प्रिया शर्मा") == "प्रिया शर्मा" and clean_name("O'Brien") == "O'Brien" and clean_name("123") == ""
+
+
+# --- calls that go wrong ----------------------------------------------------------------------
+
+def test_a_read_back_the_caller_talked_over_does_not_count(ctx):
+    from receptionist.agent import Agent
+    ctx.confirm_required = True
+    agent = Agent(ctx, None, "m")
+    details = {"customer_name": "Asha", "service": "Facial", "date": an_open_day(ctx.biz).isoformat(), "time": "12:00"}
+    line = "A facial tomorrow at twelve for Asha, shall I go ahead?"
+
+    def read_back(turn):
+        ctx.turn = turn
+        r = run_tool(ctx, "book_appointment", details)
+        agent.history.append(types.Content(role="model", parts=[text(line)]))
+        return r
+
+    assert read_back(1)["needs_confirmation"]
+    agent.note_interruption("One moment. A facial tom")      # cut off before the time
+    assert read_back(2).get("needs_confirmation")            # so it has to be read again
+    agent.note_interruption("A facial tomorrow at twelve for Asha, shall I")   # "yes!" over the last words
+    ctx.turn = 3
+    assert run_tool(ctx, "book_appointment", details)["booked"]
+
+
+def test_when_gemini_fails_the_caller_hears_an_apology_then_gets_help(settings, monkeypatch):
+    async def _no_sleep(*a, **k):
+        return None
+    monkeypatch.setattr("receptionist.main.asyncio.sleep", _no_sleep)
+
+    async def broken(contents, config):
+        raise RuntimeError("Gemini is down")
+
+    app = create_app(settings, generate=broken, background=False)
+    with TestClient(app).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA1", "from": CALLER, "to": "+1"}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "hello", "last": True}))
+        assert "once more" in said(ws)
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "hello?", "last": True}))
+        assert "call you back" in said(ws)
+        assert json.loads(ws.receive_text())["type"] == "end"
+    note = app.state.store.recent_messages()[0]
+    assert note["urgent"] and note["phone"] == CALLER
+
+
+def test_a_silent_caller_is_checked_on_then_let_go(settings, monkeypatch):
+    async def _no_wait(*a, **k):
+        return None
+    settings.silence_seconds = -0.9   # makes the first check due straight away
+    monkeypatch.setattr("receptionist.main.asyncio.sleep", _no_wait)
+    with TestClient(create_app(settings, generate=_never, background=False)).websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CA1", "from": CALLER, "to": "+1"}))
+        assert said(ws) == "Are you still there?"
+        assert "hang up" in said(ws)
+        assert json.loads(ws.receive_text())["type"] == "end"
+
+
+def test_a_broken_voice_session_is_not_a_dead_line(settings):
+    settings.owner_phone, settings.twilio_phone_number = "+919811111111", "+17312510297"
+    client = TestClient(create_app(settings, generate=_never, background=False))
+    xml = client.post("/handoff", data={"SessionStatus": "failed", "ErrorCode": "64105", "From": CALLER}).text
+    assert "problem on the line" in xml and "+919811111111" in xml
+
+
+def test_offers_whose_call_was_lost_move_on(settings):
+    from receptionist.waitlist import Waitlister
+    biz, store, dialled = load_business(), Store(settings.db_path), []
+    w = Waitlister(biz, settings, store, Notifier(settings), dialer=lambda to, oid: dialled.append(to) or "CA")
+    w.run_inline = True
+    day = an_open_day(biz)
+    for n in ("1", "2"):
+        store.add_waitlist(customer_name="P" + n, phone="+9198000000" + n, service="Facial", minutes=60, day=day.isoformat(),
+                           earliest=None, latest=None, language="english")
+    w.slot_freed(datetime.combine(day, datetime.min.time()).replace(hour=12), 60)
+    assert w.close_stuck() == 0 and len(dialled) == 1
+    with store._tx() as conn:
+        conn.execute("UPDATE offers SET updated_at='2020-01-01T00:00:00'")
+    assert w.close_stuck() == 1 and dialled[-1] == "+91980000002"
+
+
+# --- "Watch it fill a slot" --------------------------------------------------------------------
+
+@pytest.mark.parametrize("language", ["english", "hindi"])
+def test_visitors_see_their_own_browser_ring_and_fill_the_slot(secured, monkeypatch, language):
+    import re
+    from receptionist.browser import BrowserCalls
+    monkeypatch.setattr(BrowserCalls, "token", lambda self: {"token": "jwt", "identity": "web-00000000000000aa"})
+    dialled = []
+    replies = iter([model_turn(call("accept_offer")), model_turn(text("Done, see you then!"))])
+
+    async def generate(contents, config):
+        return next(replies)
+
+    app = create_app(secured, generate=generate, background=False, dialer=lambda to, oid: dialled.append((to, oid)) or "CAoffer")
+    client = TestClient(app)
+    d = client.post("/api/demo", json={"name": "priya", "language": language}).json()
+    assert d["status"] == "ready" and d["visitor"] == "Priya" and any(r["slot"] for r in d["rows"])
+    box = app.state.builder.get(d["id"])
+    box.waitlister.run_inline = True
+    assert client.post(f"/api/demo/{d['id']}/cancel").json()["status"] == "calling"
+    assert client.post(f"/api/demo/{d['id']}/cancel").status_code == 409
+    to, offer = dialled[0]
+    assert to == "client:web-00000000000000aa"
+
+    url = f"/twiml?offer={offer}&biz={d['id']}"
+    form = {"CallSid": "CAoffer", "From": "+17312510297", "To": to, "Direction": "outbound-api"}
+    xml = client.post(url, data=form, headers=signed("https://example.test" + url, form)).text
+    assert "Priya" in xml and "AI receptionist" in xml and f'name="biz" value="{d["id"]}"' in xml
+    assert ("नमस्ते" in xml) == (language == "hindi")
+    params = dict(re.findall(r'<Parameter name="(\w+)" value="([^"]+)"', xml))
+    with client.websocket_connect("/ws", headers=signed("wss://example.test/ws")) as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CAoffer", "from": "+17312510297", "to": to,
+                                 "direction": "outbound-api", "customParameters": params}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "yes please", "last": True}))
+        assert "see you then" in said(ws)
+    done = client.get(f"/api/demo/{d['id']}").json()
+    assert done["status"] == "accepted" and done["seconds"]["accepted"] >= done["seconds"]["answered"] >= 0
+    assert [r["name"] for r in done["rows"] if r["refilled"]] == ["Priya"]
+    assert app.state.store.all_bookings(datetime(2000, 1, 1)) == []      # the real salon's calendar is untouched
+
+
+def test_demo_businesses_can_only_ring_browsers(settings):
+    from receptionist.waitlist import Waitlister
+    w = Waitlister(load_business(), settings, Store(":memory:"), Notifier(settings), biz_id="b00000001")
+    with pytest.raises(ValueError):
+        w._twilio_dialer("+919800000001", 1)
