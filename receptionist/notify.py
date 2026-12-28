@@ -92,6 +92,8 @@ class Notifier:
 class QuietNotifier:
     """For demo sandboxes: never texts anyone and never writes to the sheet."""
 
+    quiet = True
+
     def sms(self, to: str, body: str) -> None:
         log.info("sandbox: SMS not sent to %s", to)
 

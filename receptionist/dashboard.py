@@ -172,7 +172,10 @@ PAGE = r"""<!DOCTYPE html>
 </main>
 
 <script>
-const token = new URLSearchParams(location.search).get("token") || "";
+const params = new URLSearchParams(location.search);
+const token = params.get("token") || "", bizId = params.get("biz") || "";
+const SANDBOX = {{SANDBOX}};
+const qs = () => bizId ? "biz=" + encodeURIComponent(bizId) : "token=" + encodeURIComponent(token);
 const q = s => document.getElementById(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const rupees = n => "₹" + Number(n || 0).toLocaleString("en-IN");
@@ -251,7 +254,7 @@ function schedule(d, rescuedRefs) {
     const meta = `${time(it.start)} · ${esc(it.service)} · ${rupees(d.prices[it.service])} · #${esc(it.ref)}`;
     html += `<div class="appt ${cls} ${compact ? "compact" : ""} ${fresh("b" + it.ref + it.status)}" style="top:${(it.s - startMin) * PX + 2}px;height:${h}px;left:calc(${left}% + 4px);width:calc(${w}% - 8px)">
       <div class="txt"><b>${esc(it.customer_name)}</b> ${langBadge(it.language)}${tag}${compact ? ` <span class="meta">${meta}</span>` : `<div class="meta">${meta}</div>`}</div>
-      ${it.status === "booked" ? `<span class="act"><button class="btn ghost" data-remind="${esc(it.ref)}" title="Swagat calls the customer now to confirm">Remind</button>
+      ${it.status === "booked" ? `<span class="act">${SANDBOX ? "" : `<button class="btn ghost" data-remind="${esc(it.ref)}" title="Swagat calls the customer now to confirm">Remind</button>`}
         <button class="btn ghost" data-cancel="${esc(it.ref)}">Cancel</button></span>` : ""}</div>`;
   });
   q("schedule").innerHTML = html + "</div>";
@@ -265,7 +268,7 @@ function liveCall(d) {
     ${live ? '<span class="pill live"><span class="dot"></span>On the line</span>' : `<span class="badge">${esc(c.outcome || "completed")}</span>`}
     ${langBadge(c.language)}<span class="when" style="margin-left:auto">${esc(who(c.phone))} · ${ago(c.started_at)}</span>`;
   liveSid = live && (d.live || []).includes(c.call_sid) ? c.call_sid : null;
-  q("ownerctl").style.display = liveSid ? "flex" : "none";
+  q("ownerctl").style.display = liveSid && !SANDBOX ? "flex" : "none";
   q("takeover").style.display = d.can_takeover ? "" : "none";
   const key = c.call_sid + c.transcript.length + live;
   if (key !== lastChat) {
@@ -334,7 +337,7 @@ function messages(d) {
 
 async function refresh() {
   try {
-    const r = await fetch("/api/state?token=" + encodeURIComponent(token));
+    const r = await fetch("/api/state?" + qs());
     if (!r.ok) throw new Error(r.status);
     state = await r.json();
     serverOffset = dt(state.now) - Date.now();
@@ -365,7 +368,7 @@ document.addEventListener("click", async (e) => {
   const ref = t.dataset.cancel;
   if (!confirm("Cancel booking #" + ref + "?\n\nSwagat will phone the waitlist to fill the slot.")) return;
   t.disabled = true;
-  await fetch(`/api/bookings/${encodeURIComponent(ref)}/cancel?token=` + encodeURIComponent(token), {method: "POST"});
+  await fetch(`/api/bookings/${encodeURIComponent(ref)}/cancel?` + qs(), {method: "POST"});
   refresh();
 });
 
@@ -401,6 +404,10 @@ q("takeover").addEventListener("click", async () => {
   setTimeout(() => { q("takeover").disabled = false; }, 5000);
 });
 
+if (SANDBOX) {  // a visitor-made demo: view and cancel only, no outbound calls
+  q("callme").style.display = "none";
+  q("status").insertAdjacentHTML("afterend", '<span class="badge" style="margin-left:6px">Demo receptionist · private link</span>');
+}
 refresh(); setInterval(refresh, 2000);
 </script>
 </body>

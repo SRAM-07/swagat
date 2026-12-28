@@ -192,7 +192,8 @@ def book_appointment(ctx: CallContext, customer_name: str, service: str, date: s
                                  f"Ref {booking['ref']}. {biz.address}. Reply not monitored; call us to change.")
     ctx.notifier.sms_owner(f"New booking {booking['ref']}: {booking['customer_name']} ({ctx.caller}), {svc.name}, {when}")
     ctx.notifier.booking_changed("booked", booking)
-    return {"booked": True, **pub, "price_rupees": svc.price, "sms_sent_to_caller": bool(ctx.caller)}
+    texted = ctx.caller.startswith("+") and not getattr(ctx.notifier, "quiet", False)
+    return {"booked": True, **pub, "price_rupees": svc.price, "sms_sent_to_caller": texted}
 
 
 def find_my_bookings(ctx: CallContext) -> dict:

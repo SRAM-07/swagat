@@ -107,6 +107,7 @@ PAGE = r"""<!DOCTYPE html>
   .profile table { width:100%; border-collapse:collapse; font-size:14px; margin:6px 0 12px; }
   .profile td { padding:5px 0; border-top:1px solid var(--line); }
   .profile td:last-child { text-align:right; color:var(--ink2); }
+  .dashlink { display:inline-block; margin-top:14px; font-size:14px; font-weight:600; }
   .profile .hrs { font-size:13px; color:var(--ink2); margin-bottom:14px; }
   footer { padding:28px 0 48px; color:var(--muted); font-size:14px; border-top:1px solid var(--line); }
   @media (max-width: 900px) { .hero, .build { grid-template-columns:1fr; gap:32px; } .cards, .steps { grid-template-columns:1fr; } nav .links { display:none; } }
@@ -283,7 +284,9 @@ $("build").addEventListener("click", async () => {
     $("profile").innerHTML = `<h3>${esc(p.name)}</h3><div class="kind">${esc(p.type)}${p.address ? " · " + esc(p.address) : ""}</div>
       <table>${p.services.map(s => `<tr><td>${esc(s.name)}</td><td>${s.minutes} min · ₹${Number(s.price).toLocaleString("en-IN")}</td></tr>`).join("")}</table>
       <div class="hrs">🕘 ${esc(fmtHours(p.hours))}</div>
-      <button class="talk" id="talkMine" type="button"><span class="mic">🎙️</span><span>Talk to ${esc(p.name)}</span></button>`;
+      <button class="talk" id="talkMine" type="button"><span class="mic">🎙️</span><span>Talk to ${esc(p.name)}</span></button>
+      <a class="dashlink" href="/dashboard?biz=${encodeURIComponent(d.id)}" target="_blank" rel="noopener">Open ${esc(p.name)}'s owner dashboard ↗</a>
+      <div class="note">Your receptionist has its own private calendar. Keep this link to see its bookings and calls.</div>`;
     $("talkMine").addEventListener("click", () => {
       if (call) return;
       document.querySelector(".phone header").innerHTML = `<div class="mark" style="width:30px;height:30px;font-size:14px">${esc(p.name[0] || "S")}</div>

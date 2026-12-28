@@ -403,9 +403,17 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         if settings.dashboard_token and request.query_params.get("token") != settings.dashboard_token:
             raise HTTPException(status_code=401, detail="add ?token=... to the URL")
 
+    def scope(request: Request):
+        """Whose dashboard: a visitor-made sandbox (its private ID is the key) or the real business (token)."""
+        box = builder.get(request.query_params.get("biz"))
+        if box:
+            return box.store, box.biz, box
+        check_token(request)
+        return store, biz, None
+
     @app.get("/api/state")
     async def state(request: Request) -> JSONResponse:
-        check_token(request)
+        store, biz, box = scope(request)  # noqa: F841 - shadow the real business for sandboxes
         now = now_local(biz)
         today = now.replace(hour=0, minute=0)
         days = []
@@ -425,19 +433,21 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             "calls": store.recent_calls(),
             "waitlist": store.recent_waitlist(),
             "live": [sid for sid, e in live.items() if e["ctx"].store is store],
-            "can_takeover": bool(settings.owner_phone),
+            "can_takeover": bool(settings.owner_phone) and not box,
+            "sandbox": bool(box),
             "offers": store.recent_offers(),
         })
 
     @app.post("/api/bookings/{ref}/cancel")
     async def owner_cancel(ref: str, request: Request) -> JSONResponse:
         """The owner cancels from the dashboard (e.g. the customer phoned or messaged)."""
-        check_token(request)
-        b = store.get_booking(ref)
-        if not b or not store.cancel_booking(ref):
+        st, _, box = scope(request)
+        b = st.get_booking(ref)
+        if not b or not st.cancel_booking(ref):
             raise HTTPException(status_code=404, detail="no active booking with that reference")
-        notifier.booking_changed("cancelled by owner", b)
-        waitlister.slot_freed(datetime.fromisoformat(b["start"]), b["minutes"])
+        if not box:  # sandboxes never notify anyone or phone a waitlist
+            notifier.booking_changed("cancelled by owner", b)
+            waitlister.slot_freed(datetime.fromisoformat(b["start"]), b["minutes"])
         return JSONResponse({"cancelled": ref})
 
     @app.post("/api/bookings/{ref}/remind")
@@ -545,10 +555,11 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
 
     @app.get("/dashboard", response_class=HTMLResponse)
     async def dashboard(request: Request) -> HTMLResponse:
-        check_token(request)
+        _, bz, box = scope(request)
         from .dashboard import PAGE
 
-        return HTMLResponse(PAGE.replace("{{BUSINESS}}", escape(biz.name)).replace("{{OWNER_PHONE}}", escape(settings.owner_phone)))
+        page = PAGE.replace("{{BUSINESS}}", escape(bz.name)).replace("{{OWNER_PHONE}}", "" if box else escape(settings.owner_phone))
+        return HTMLResponse(page.replace("{{SANDBOX}}", "true" if box else "false"))
 
     @app.get("/health")
     async def health() -> dict:

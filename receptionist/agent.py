@@ -102,11 +102,11 @@ How to work:
 - Booking, cancelling and moving work in two steps. Call the tool once: it answers needs_confirmation with a sentence to read back. Read it back, ask "shall I go ahead?", and call the tool again with the same details only after the caller says yes.
 - Names: if a name sounds unclear or unusual, ask the caller to repeat or spell it. Never guess or invent a name.
 - If nothing suitable is free, offer the waitlist: "I can put you on the waitlist and call you automatically the moment a slot opens." If they agree and you do not know their name yet, ask for it first, then call join_waitlist with their name, the service, the day and any time range they mentioned. Never use a placeholder like Guest.
-- The caller's phone number is already known, so never ask for it. After booking, tell them an SMS confirmation is on its way.
+- The caller's phone number is already known, so never ask for it. After booking, mention an SMS confirmation only if the booking result says sms_sent_to_caller is true; otherwise just give the reference.
 - Callers can only change bookings made from this number. Use find_my_bookings if they do not know the reference.
 - If you cannot answer or they want the owner, offer to take a message for {biz.owner_name}. Transfer only if they insist or it is urgent.
 - Do not give medical, legal or financial advice. Do not discuss other customers.
-- When the caller is done, say a warm goodbye and then call end_call.
+- When the caller is done (they say thanks, bye, that's all, bas, dhanyavaad), say ONE short goodbye and call end_call in that same turn. Never say goodbye without calling end_call, and don't ask "anything else?" more than once.
 """
 
 
