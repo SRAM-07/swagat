@@ -42,7 +42,6 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
     waitlister = Waitlister(biz, settings, store, notifier, dialer=dialer)
     reminders = Reminders(biz, settings, store, notifier, dialer=reminder_dialer)
     browser = BrowserCalls(settings)
-    builder = Builder(make_profile)
     live: dict[str, dict] = {}  # call SID -> the live call's context and controls
     greetings: dict[str, str] = {}  # CallSid -> welcome greeting, so it shows in the transcript
 
@@ -54,6 +53,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         gclient = genai.Client(api_key=settings.google_api_key)
         generate = generate or gemini_generate(gclient, settings.gemini_model)
         make_profile = make_profile or gemini_profile_maker(gclient, settings.gemini_model)
+    builder = Builder(make_profile)
 
     @asynccontextmanager
     async def lifespan(_app):
