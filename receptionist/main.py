@@ -114,17 +114,21 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                 greetings.pop(next(iter(greetings)))
         s = settings
         lang_code = LANGS[language]
+        # Help speech recognition with the words this business hears all day.
+        hints = ",".join([biz.name, "haircut", "appointment", "booking", "waitlist", "cancel", "reschedule"]
+                         + [sv.name.split(" (")[0] for sv in biz.services])
         first_voice = s.hindi_voice if language == "hindi" else s.english_voice
         xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
   <Connect action={quoteattr(f"https://{s.public_host}/handoff")}>
     <ConversationRelay url={quoteattr(s.ws_url)} welcomeGreeting={quoteattr(greeting)}
         language="{lang_code}" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(first_voice)}
-        transcriptionProvider={quoteattr(s.transcription_provider)} interruptible="any" dtmfDetection="true">{offer_param}
+        transcriptionProvider={quoteattr(s.transcription_provider)} speechModel={quoteattr(s.speech_model)}
+        interruptible="any" dtmfDetection="true" hints={quoteattr(hints)}>{offer_param}
       <Language code="en-IN" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(s.english_voice)}
-          transcriptionProvider={quoteattr(s.transcription_provider)} />
+          transcriptionProvider={quoteattr(s.transcription_provider)} speechModel={quoteattr(s.speech_model)} />
       <Language code="hi-IN" ttsProvider={quoteattr(s.tts_provider)} voice={quoteattr(s.hindi_voice)}
-          transcriptionProvider={quoteattr(s.transcription_provider)} />
+          transcriptionProvider={quoteattr(s.transcription_provider)} speechModel={quoteattr(s.speech_model)} />
     </ConversationRelay>
   </Connect>
 </Response>"""
@@ -193,7 +197,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             caller_id = settings.twilio_phone_number or form.get("To", "")
             xml = (f'<?xml version="1.0" encoding="UTF-8"?><Response>'
                    f'<Dial callerId={quoteattr(caller_id)} timeout="25">{escape(settings.owner_phone)}</Dial>'
-                   f'<Say voice="Google.en-IN-Neural2-A">Sorry, no one could pick up. We will call you back soon.</Say>'
+                   f'<Say voice="Google.en-IN-Chirp3-HD-Kore">Sorry, no one could pick up. We will call you back soon.</Say>'
                    f'</Response>')
         else:
             xml = '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>'
@@ -211,18 +215,29 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         async def send(payload: dict) -> None:
             await ws.send_text(json.dumps(payload, ensure_ascii=False))
 
-        async def reply_to(text: str) -> None:
-            assert ctx and agent
-            store.append_turn(ctx.call_sid, "caller", text)
-            answer = await agent.respond(text)
-            actions, ctx.pending = ctx.pending, []
-            # Switch the voice before speaking, so a Hindi reply is read by the Hindi voice.
-            for a in actions:
+        async def switch_voice() -> None:
+            """Apply language switches right away, so the next sentence uses the right voice."""
+            assert ctx
+            keep = []
+            for a in ctx.pending:
                 if a["type"] == "language":
                     code = LANGS[a["language"]]
                     await send({"type": "language", "ttsLanguage": code, "transcriptionLanguage": code})
-            await send({"type": "text", "token": answer, "last": True})
+                else:
+                    keep.append(a)
+            ctx.pending = keep
+
+        async def speak(piece: str) -> None:
+            await send({"type": "text", "token": piece, "last": False})
+
+        async def reply_to(text: str) -> None:
+            assert ctx and agent
+            store.append_turn(ctx.call_sid, "caller", text)
+            answer = await agent.respond(text, on_text=speak, on_tools=switch_voice)
+            await send({"type": "text", "token": "", "last": True})
             store.append_turn(ctx.call_sid, "agent", answer)
+            await switch_voice()
+            actions, ctx.pending = ctx.pending, []
             for a in actions:
                 if a["type"] in {"transfer", "hangup"}:
                     # Let the last sentence finish playing before Twilio leaves the relay.
@@ -232,6 +247,15 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                                     "reason": a.get("reason", "")}
                     await send({"type": "end", "handoffData": json.dumps(handoff_data)})
                     return
+
+        async def stop(t: asyncio.Task | None) -> None:
+            """Cancel the reply in progress and wait until it has tidied up."""
+            if t and not t.done():
+                t.cancel()
+                try:
+                    await t
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
 
         try:
             while True:
@@ -261,18 +285,19 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                     text = (message.get("voicePrompt") or "").strip()
                     if not text:
                         continue
-                    if task and not task.done():
-                        task.cancel()
+                    await stop(task)
                     task = asyncio.create_task(reply_to(text))
                 elif kind == "dtmf" and ctx and agent:
                     digit = message.get("digit", "")
-                    if task and not task.done():
-                        task.cancel()
+                    await stop(task)
                     task = asyncio.create_task(reply_to(f"(The caller pressed {digit} on the keypad.)"))
-                elif kind == "interrupt" and agent:
-                    if task and not task.done():
-                        task.cancel()
-                    agent.note_interruption(message.get("utteranceUntilInterrupt", ""))
+                elif kind == "interrupt" and agent and ctx:
+                    was_speaking = bool(task and not task.done())
+                    await stop(task)
+                    heard = message.get("utteranceUntilInterrupt", "").strip()
+                    agent.note_interruption(heard)
+                    if was_speaking and heard:
+                        store.append_turn(ctx.call_sid, "agent", heard + " …")
                 elif kind == "error":
                     log.error("ConversationRelay error: %s", message.get("description"))
         except WebSocketDisconnect:

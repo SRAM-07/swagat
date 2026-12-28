@@ -119,11 +119,15 @@ class Settings:
     google_sheet_id: str = field(default_factory=lambda: os.getenv("GOOGLE_SHEET_ID", ""))
     google_service_account_file: str = field(default_factory=lambda: os.getenv("GOOGLE_SERVICE_ACCOUNT_FILE", ""))
 
-    # Voices. Google voices sound natural for Indian English and Hindi.
-    english_voice: str = field(default_factory=lambda: os.getenv("ENGLISH_VOICE", "en-IN-Neural2-A"))
-    hindi_voice: str = field(default_factory=lambda: os.getenv("HINDI_VOICE", "hi-IN-Neural2-A"))
+    # Voices: Google's Chirp 3 HD "Kore", a natural female voice, in Indian English and Hindi, so the
+    # receptionist sounds like the same person in both languages. Any Twilio-supported voice works,
+    # e.g. TTS_PROVIDER=ElevenLabs with ElevenLabs voice IDs.
+    english_voice: str = field(default_factory=lambda: os.getenv("ENGLISH_VOICE", "en-IN-Chirp3-HD-Kore"))
+    hindi_voice: str = field(default_factory=lambda: os.getenv("HINDI_VOICE", "hi-IN-Chirp3-HD-Kore"))
     tts_provider: str = field(default_factory=lambda: os.getenv("TTS_PROVIDER", "Google"))
-    transcription_provider: str = field(default_factory=lambda: os.getenv("TRANSCRIPTION_PROVIDER", "Google"))
+    # Speech recognition: Twilio recommends Deepgram nova-3 for en-IN and hi-IN.
+    transcription_provider: str = field(default_factory=lambda: os.getenv("TRANSCRIPTION_PROVIDER", "Deepgram"))
+    speech_model: str = field(default_factory=lambda: os.getenv("SPEECH_MODEL", "nova-3-general"))
 
     @property
     def ws_url(self) -> str:

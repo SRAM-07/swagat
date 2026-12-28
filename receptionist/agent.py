@@ -17,8 +17,11 @@ log = logging.getLogger("swagat.agent")
 
 MAX_TOOL_ROUNDS = 5
 
-# generate(contents, config) -> GenerateContentResponse. Swappable so tests can run without Gemini.
+# generate(contents, config) -> a stream of GenerateContentResponse chunks (or one response).
+# Swappable so tests can run without Gemini.
 Generate = Callable[[list[types.Content], types.GenerateContentConfig], Awaitable[Any]]
+TextSink = Callable[[str], Awaitable[None]]
+Hook = Callable[[], Awaitable[None]]
 
 
 def system_prompt(ctx: CallContext) -> str:
@@ -108,22 +111,41 @@ class Agent:
             automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
             temperature=0.4,
             max_output_tokens=300,
+            # Phone calls need speed more than deep reasoning.
+            thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.MINIMAL),
         )
 
-    async def respond(self, caller_text: str) -> str:
-        """Add the caller's words, run any tools Gemini asks for, return the text to speak."""
+    async def respond(self, caller_text: str, on_text: TextSink | None = None,
+                      on_tools: Hook | None = None) -> str:
+        """Add the caller's words, run any tools Gemini asks for, and return everything spoken.
+
+        Text is streamed: each piece goes to `on_text` as soon as Gemini produces it, so the caller
+        hears the first words while the rest is still being written. `on_tools` runs after each round
+        of tool calls (the WebSocket uses it to switch the voice before the next sentence).
+        """
         self.history.append(types.Content(role="user", parts=[types.Part.from_text(text=caller_text)]))
         spoken: list[str] = []
         for _ in range(MAX_TOOL_ROUNDS):
-            response = await self.generate(self.history, self._config())
-            candidate = response.candidates[0] if response.candidates else None
-            content = candidate.content if candidate and candidate.content else None
-            if not content or not content.parts:
+            parts: list[types.Part] = []
+            try:
+                async for chunk in _chunks(await self.generate(self.history, self._config())):
+                    candidate = chunk.candidates[0] if chunk.candidates else None
+                    for part in (candidate.content.parts if candidate and candidate.content and candidate.content.parts else []):
+                        parts.append(part)
+                        if part.text and not part.thought:
+                            spoken.append(part.text)
+                            if on_text:
+                                await on_text(part.text)
+            except asyncio.CancelledError:
+                # Interrupted mid-sentence: keep what we produced so the history stays a valid dialogue.
+                if parts:
+                    self.history.append(types.Content(role="model", parts=_merge_text(parts)))
+                raise
+            if not parts:
                 break
-            # Keep Gemini's turn exactly as returned (it can carry thought signatures needed for tool use).
-            self.history.append(content)
-            calls = [p.function_call for p in content.parts if p.function_call]
-            spoken += [p.text for p in content.parts if p.text and not p.thought]
+            # Keep Gemini's turn as returned (function calls can carry thought signatures needed for tool use).
+            self.history.append(types.Content(role="model", parts=_merge_text(parts)))
+            calls = [p.function_call for p in parts if p.function_call]
             if not calls:
                 break
             results = []
@@ -131,11 +153,17 @@ class Agent:
                 result = await asyncio.to_thread(run_tool, self.ctx, call.name, dict(call.args or {}))
                 results.append(types.Part.from_function_response(name=call.name, response={"result": result}, id=call.id))
             self.history.append(types.Content(role="user", parts=results))
+            if on_tools:
+                await on_tools()
             # Goodbye already said alongside end_call or transfer: no need for another model turn.
             if spoken and any(a["type"] in {"hangup", "transfer"} for a in self.ctx.pending):
                 break
-        text = " ".join(t.strip() for t in spoken if t.strip())
-        return text or self._fallback()
+        text = "".join(spoken).strip()
+        if not text:
+            text = self._fallback()
+            if on_text:
+                await on_text(text)
+        return text
 
     def _fallback(self) -> str:
         if self.ctx.language == "hindi":
@@ -155,10 +183,46 @@ class Agent:
 
 
 def gemini_generate(client, model: str) -> Generate:
+    """Streaming Gemini call: resolves to an async iterator of response chunks."""
+    state = {"thinking_ok": True}
+
     async def _generate(contents, config):
-        return await client.aio.models.generate_content(model=model, contents=contents, config=config)
+        if not state["thinking_ok"]:
+            config = config.model_copy(update={"thinking_config": None})
+        try:
+            return await client.aio.models.generate_content_stream(model=model, contents=contents, config=config)
+        except Exception as e:  # noqa: BLE001
+            # Some models don't accept a thinking level; drop it once and carry on.
+            if state["thinking_ok"] and "thinking" in str(e).lower():
+                log.warning("model rejected the thinking setting, retrying without it: %s", e)
+                state["thinking_ok"] = False
+                return await client.aio.models.generate_content_stream(
+                    model=model, contents=contents, config=config.model_copy(update={"thinking_config": None}))
+            raise
 
     return _generate
+
+
+async def _chunks(result):
+    """Accept either a stream of chunks or a single response (handy for tests)."""
+    if hasattr(result, "__aiter__"):
+        async for chunk in result:
+            yield chunk
+    else:
+        yield result
+
+
+def _merge_text(parts: list[types.Part]) -> list[types.Part]:
+    """Streaming splits text into many small parts; join neighbouring plain-text parts back together."""
+    merged: list[types.Part] = []
+    for p in parts:
+        plain = p.text is not None and not p.thought and not p.thought_signature and not p.function_call
+        if plain and merged and merged[-1].text is not None and not merged[-1].thought \
+                and not merged[-1].thought_signature and not merged[-1].function_call:
+            merged[-1] = types.Part.from_text(text=merged[-1].text + p.text)
+        else:
+            merged.append(p)
+    return merged
 
 
 def describe(content: types.Content) -> str:
