@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
+import time
 from datetime import datetime
 from typing import Any, Awaitable, Callable
 
@@ -16,6 +18,12 @@ from .tools import DECLARATIONS, CallContext, run_tool
 log = logging.getLogger("swagat.agent")
 
 MAX_TOOL_ROUNDS = 5
+# Tools that need a second model call before the caller hears anything: say a few words first.
+LOOKUP_TOOLS = {"check_availability", "find_my_bookings", "book_appointment", "cancel_appointment",
+                "reschedule_appointment", "join_waitlist", "accept_offer", "confirm_booking"}
+FILLER = {"english": "One moment.", "hindi": "एक सेकंड।"}
+# If Gemini hasn't started answering by then, give up on that model and try the next one.
+FIRST_REPLY_TIMEOUT = float(os.environ.get("GEMINI_FIRST_REPLY_TIMEOUT", "5"))
 
 # generate(contents, config) -> a stream of GenerateContentResponse chunks (or one response).
 # Swappable so tests can run without Gemini.
@@ -139,10 +147,16 @@ class Agent:
         self.ctx.turn += 1
         self.history.append(types.Content(role="user", parts=[types.Part.from_text(text=caller_text)]))
         spoken: list[str] = []
-        for _ in range(MAX_TOOL_ROUNDS):
+        started = time.monotonic()
+        filled = False
+        for round_no in range(MAX_TOOL_ROUNDS):
             parts: list[types.Part] = []
+            t0 = time.monotonic()
+            first_at: float | None = None
             try:
                 async for chunk in _chunks(await self.generate(self.history, self._config())):
+                    if first_at is None:
+                        first_at = time.monotonic() - t0
                     candidate = chunk.candidates[0] if chunk.candidates else None
                     for part in (candidate.content.parts if candidate and candidate.content and candidate.content.parts else []):
                         parts.append(part)
@@ -160,8 +174,17 @@ class Agent:
             # Keep Gemini's turn as returned (function calls can carry thought signatures needed for tool use).
             self.history.append(types.Content(role="model", parts=_merge_text(parts)))
             calls = [p.function_call for p in parts if p.function_call]
+            log.info("call %s turn %d round %d: first reply %.2fs, done %.2fs, tools %s",
+                     self.ctx.call_sid[-6:], self.ctx.turn, round_no, first_at or 0, time.monotonic() - t0,
+                     [c.name for c in calls] or "-")
             if not calls:
                 break
+            # Nothing said yet and we're about to look something up: say a few words so the line isn't silent.
+            if not spoken and not filled and on_text and any(c.name in LOOKUP_TOOLS for c in calls):
+                filled = True
+                line = FILLER["hindi" if self.ctx.language == "hindi" else "english"]
+                spoken.append(line + " ")
+                await on_text(line + " ")
             results = []
             for call in calls:
                 result = await asyncio.to_thread(run_tool, self.ctx, call.name, dict(call.args or {}))
@@ -172,6 +195,7 @@ class Agent:
             # Goodbye already said alongside end_call or transfer: no need for another model turn.
             if spoken and any(a["type"] in {"hangup", "transfer"} for a in self.ctx.pending):
                 break
+        log.info("call %s turn %d answered in %.2fs", self.ctx.call_sid[-6:], self.ctx.turn, time.monotonic() - started)
         text = "".join(spoken).strip()
         if not text:
             text = self._fallback()
@@ -200,7 +224,8 @@ def _busy(e: Exception) -> bool:
     """Overloaded or rate-limited: worth retrying, or trying another model."""
     code = getattr(e, "code", None) or getattr(e, "status_code", None)
     text = str(e).lower()
-    return code in (429, 500, 503, 504) or "unavailable" in text or "overloaded" in text or "high demand" in text
+    return (isinstance(e, (asyncio.TimeoutError, TimeoutError)) or code in (429, 500, 503, 504)
+            or "unavailable" in text or "overloaded" in text or "high demand" in text)
 
 
 async def call_with_fallback(models: list[str], fn):
@@ -214,7 +239,11 @@ async def call_with_fallback(models: list[str], fn):
                 if i == 0 and not _busy(e):
                     raise          # a real error with the main model: don't hide it
                 last = e           # busy, or a backup model that isn't available: keep going
-                log.warning("Gemini %s busy (%s), %s", model, str(e)[:80], "retrying" if attempt == 0 and i == 0 else "trying next model")
+                slow = isinstance(e, (asyncio.TimeoutError, TimeoutError))
+                log.warning("Gemini %s %s, trying %s", model, "too slow" if slow else f"busy ({str(e)[:80]})",
+                            "the next model" if slow or attempt or i else "again")
+                if slow:
+                    break          # waiting again on a slow model only doubles the silence
                 await asyncio.sleep(0.4)
     raise last  # type: ignore[misc]
 
@@ -224,7 +253,7 @@ def gemini_generate(client, model: str, fallbacks: list[str] | None = None) -> G
     state = {"thinking_ok": True}
     models = [model] + [m for m in (fallbacks or []) if m and m != model]
 
-    async def _one(m, contents, config):
+    async def _open(m, contents, config):
         if not state["thinking_ok"]:
             config = config.model_copy(update={"thinking_config": None})
         try:
@@ -238,10 +267,38 @@ def gemini_generate(client, model: str, fallbacks: list[str] | None = None) -> G
                     model=m, contents=contents, config=config.model_copy(update={"thinking_config": None}))
             raise
 
+    async def _one(m, contents, config):
+        return await first_chunk_within(_open(m, contents, config), FIRST_REPLY_TIMEOUT)
+
     async def _generate(contents, config):
         return await call_with_fallback(models, lambda m: _one(m, contents, config))
 
     return _generate
+
+
+async def first_chunk_within(opening, timeout: float):
+    """Open a stream and wait for its first chunk, at most `timeout` seconds (raises TimeoutError).
+
+    Errors that arrive with the first chunk (Gemini often reports "busy" there) surface here too,
+    so call_with_fallback can try another model before the caller has heard anything.
+    """
+    async def first():
+        stream = await opening
+        it = stream.__aiter__()
+        try:
+            return it, await it.__anext__()
+        except StopAsyncIteration:
+            return it, None
+
+    it, head = await asyncio.wait_for(first(), timeout)
+
+    async def rest():
+        if head is None:
+            return
+        yield head
+        async for chunk in it:
+            yield chunk
+    return rest()
 
 
 async def _chunks(result):
