@@ -275,7 +275,7 @@ def test_cancellation_calls_waitlist_and_fills_the_slot(settings, monkeypatch):
                 reply = said(ws)
             return reply
 
-    assert talk(CALLER, "CA1", ["book 6pm", "yes"]) == "Booked."
+    assert talk(CALLER, "CA1", ["book 6pm", "yes"]) == "One moment. Booked."
     talk(PRIYA, "CA2", "6pm please, else waitlist")
     talk(ANU, "CA3", "morning waitlist")
     assert dialled == []
@@ -290,7 +290,7 @@ def test_cancellation_calls_waitlist_and_fills_the_slot(settings, monkeypatch):
 
     reply = talk(PRIYA, "CAoffer", "yes!", {"to": PRIYA, "from": "+17312510297", "direction": "outbound-api",
                                              "customParameters": {"offer": str(offer_id)}})
-    assert reply == "Done, see you at six!"
+    assert reply == "One moment. Done, see you at six!"
     state = client.get("/api/state").json()
     live = [b for b in state["bookings"] if b["status"] == "booked"]
     assert len(live) == 1 and live[0]["customer_name"] == "Priya" and live[0]["start"].endswith("18:00:00")
@@ -541,7 +541,7 @@ def test_visitor_made_receptionist_takes_calls_in_its_own_sandbox(settings):
         for words in ["cleaning tomorrow at 10, Asha", "yes"]:
             ws.send_text(json.dumps({"type": "prompt", "voicePrompt": words, "last": True}))
             reply = said(ws)
-    assert reply == "Booked!"
+    assert reply == "One moment. Booked!"
     assert "Smile Dental" in configs[0].system_instruction and "Glow Studio" not in configs[0].system_instruction
     # The booking lives in the sandbox, not in the real salon's calendar.
     assert client.get("/api/state").json()["bookings"] == []
@@ -663,3 +663,53 @@ def test_expired_sandbox_never_falls_back_to_the_real_business(settings):
     twiml = client.post("/twiml?browser=1", data={"From": "client:web-00000001", "biz": "b12345678"}).text
     assert "expired" in twiml and "<Hangup/>" in twiml and "Glow Studio" not in twiml and "ConversationRelay" not in twiml
     assert client.get("/api/businesses/b12345678").status_code == 404
+
+
+def test_slow_gemini_moves_to_the_backup_model_quickly():
+    import asyncio as aio
+    import time as t
+    from receptionist.agent import call_with_fallback, first_chunk_within
+
+    async def stream(words):
+        yield words
+
+    async def open_stream(model):
+        if model == "main":
+            await aio.sleep(30)          # Gemini stuck: nobody should wait this long
+        return stream(f"hello from {model}")
+
+    async def fn(model):
+        return await first_chunk_within(open_stream(model), 0.2)
+
+    async def run():
+        start = t.monotonic()
+        chunks = [c async for c in await call_with_fallback(["main", "backup"], fn)]
+        return chunks, t.monotonic() - start
+
+    chunks, took = aio.run(run())
+    assert chunks == ["hello from backup"] and took < 1.0
+
+
+def test_caller_hears_something_while_swagat_checks_the_calendar(settings, tmp_path):
+    from receptionist.agent import Agent
+    from receptionist.config import load_business
+    from receptionist.store import Store
+    from receptionist.tools import CallContext
+
+    biz = load_business()
+    ctx = CallContext(call_sid="CAfill", caller=CALLER, biz=biz, settings=settings,
+                      store=Store(str(tmp_path / "f.db")), notifier=__import__("receptionist.notify", fromlist=["x"]).QuietNotifier())
+    replies = iter([model_turn(call("check_availability", service="Haircut", day="tomorrow")),
+                    model_turn(text("We have five and six PM."))])
+
+    async def generate(contents, config):
+        return next(replies)
+
+    heard = []
+
+    async def on_text(t):
+        heard.append(t)
+
+    import asyncio as aio
+    aio.run(Agent(ctx, generate, "m").respond("haircut tomorrow?", on_text=on_text))
+    assert heard[0].startswith("One moment") and "".join(heard).endswith("five and six PM.")
