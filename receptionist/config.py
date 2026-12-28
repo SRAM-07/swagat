@@ -67,7 +67,10 @@ def _parse_hours(raw: dict) -> dict[str, tuple[time, time] | None]:
 
 def load_business(path: str | Path | None = None) -> Business:
     path = Path(path or os.getenv("BUSINESS_FILE", Path(__file__).parent.parent / "business.yaml"))
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    return business_from_dict(yaml.safe_load(path.read_text(encoding="utf-8")))
+
+
+def business_from_dict(data: dict) -> Business:
     return Business(
         name=data["name"],
         type=data.get("type", "business"),

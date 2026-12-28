@@ -96,14 +96,26 @@ PAGE = r"""<!DOCTYPE html>
   .step b { display:block; color:var(--ink); margin-bottom:4px; }
   .step::before { counter-increment:step; content:counter(step); display:inline-grid; place-items:center; width:26px; height:26px; border-radius:50%;
                   background:var(--accent-soft); color:var(--accent); font-weight:700; font-size:13px; margin-bottom:10px; }
+  .build { display:grid; grid-template-columns:1fr 1fr; gap:28px; align-items:start; }
+  textarea { width:100%; font:inherit; font-size:15px; padding:14px 16px; border:1px solid var(--line); border-radius:14px; background:#fff; resize:vertical; }
+  textarea:focus, .talk:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  button.chip { cursor:pointer; font:inherit; font-size:13px; }
+  button.chip:hover { border-color:var(--accent); color:var(--accent); }
+  .profile { background:var(--card); border:1px solid var(--line); border-radius:var(--radius); padding:20px; min-height:220px; display:flex; flex-direction:column; }
+  .profile h3 { margin:0; font-size:20px; }
+  .profile .kind { color:var(--muted); font-size:14px; margin-bottom:12px; }
+  .profile table { width:100%; border-collapse:collapse; font-size:14px; margin:6px 0 12px; }
+  .profile td { padding:5px 0; border-top:1px solid var(--line); }
+  .profile td:last-child { text-align:right; color:var(--ink2); }
+  .profile .hrs { font-size:13px; color:var(--ink2); margin-bottom:14px; }
   footer { padding:28px 0 48px; color:var(--muted); font-size:14px; border-top:1px solid var(--line); }
-  @media (max-width: 900px) { .hero { grid-template-columns:1fr; gap:32px; } .cards, .steps { grid-template-columns:1fr; } nav .links { display:none; } }
+  @media (max-width: 900px) { .hero, .build { grid-template-columns:1fr; gap:32px; } .cards, .steps { grid-template-columns:1fr; } nav .links { display:none; } }
 </style>
 </head>
 <body>
 <div class="wrap">
   <nav><div class="mark">S</div><b>Swagat</b>
-    <div class="links"><a href="#different">What's different</a><a href="#how">How it works</a><a href="https://github.com/SRAM-07/swagat">GitHub</a></div>
+    <div class="links"><a href="#yours">Try your business</a><a href="#different">What's different</a><a href="#how">How it works</a><a href="https://github.com/SRAM-07/swagat">GitHub</a></div>
   </nav>
 
   <div class="hero">
@@ -138,6 +150,24 @@ PAGE = r"""<!DOCTYPE html>
   </div>
 </div>
 
+<section class="band" id="yours"><div class="wrap">
+  <h2>Try it with your own business</h2>
+  <p class="sub">Describe any small business in a sentence or two. Swagat sets up a receptionist for it in seconds, and you can talk to it right away.</p>
+  <div class="build">
+    <div>
+      <textarea id="desc" rows="4" maxlength="1200" placeholder="e.g. Smile Dental, Koramangala. Cleaning ₹800 (30 min), filling ₹1500 (45 min), root canal ₹6000 (90 min). Open 9 to 6, closed Sunday. Two dentists."></textarea>
+      <div class="chips" style="margin-top:10px">
+        <button class="chip ex" type="button" data-ex="Smile Dental, Koramangala, Bengaluru. Cleaning ₹800 for 30 minutes, filling ₹1500 for 45 minutes, root canal ₹6000 for 90 minutes. Open 9am to 6pm, closed Sunday. Two dentists.">🦷 Dental clinic</button>
+        <button class="chip ex" type="button" data-ex="FitZone gym, HSR Layout. Personal training session ₹700 for 60 minutes, trial class free for 45 minutes, diet consultation ₹500 for 30 minutes. Open 6am to 10pm every day.">🏋️ Gym</button>
+        <button class="chip ex" type="button" data-ex="Bright Minds tuition centre, Jayanagar. Maths class ₹400 per hour, science class ₹400 per hour, demo class free 30 minutes. Open 4pm to 8pm weekdays and 9am to 1pm Saturday, closed Sunday.">📚 Tuition centre</button>
+      </div>
+      <button class="talk" id="build" type="button" style="margin-top:16px"><span class="mic">✨</span><span id="buildLabel">Create my receptionist</span></button>
+      <div class="note" id="buildNote"></div>
+    </div>
+    <div class="profile" id="profile"><div class="placeholder">Your receptionist's setup appears here: services, prices and opening hours, ready to take calls.</div></div>
+  </div>
+</div></section>
+
 <section class="band" id="different"><div class="wrap">
   <h2>Most AI receptionists wait for the phone to ring. Swagat picks it up itself.</h2>
   <p class="sub">A missed call or an empty chair is lost money for a small shop. Swagat answers every call and also works on its own to keep the calendar full.</p>
@@ -166,7 +196,8 @@ PAGE = r"""<!DOCTYPE html>
 const BROWSER_READY = {{BROWSER_READY}};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-let device = null, call = null, identity = null, poll = null, muted = false, lastKey = "";
+let device = null, call = null, identity = null, poll = null, muted = false, lastKey = "", currentBiz = null;
+const DEFAULT_HEADER = document.querySelector(".phone header").innerHTML;
 
 function setState(text, on) { $("state").textContent = text; $("state").className = "state" + (on ? " on" : ""); }
 function setButton(live, label, disabled) {
@@ -176,7 +207,7 @@ function setButton(live, label, disabled) {
 async function refreshSession() {
   if (!identity) return;
   try {
-    const r = await fetch("/api/session/" + identity);
+    const r = await fetch("/api/session/" + identity + (currentBiz ? "?biz=" + currentBiz : ""));
     if (!r.ok) return;
     const d = await r.json();
     const c = d.calls[0];
@@ -200,7 +231,9 @@ async function refreshSession() {
   } catch (e) {}
 }
 
-async function start() {
+async function start(bizId) {
+  currentBiz = bizId || null;
+  if (!currentBiz) document.querySelector(".phone header").innerHTML = DEFAULT_HEADER;
   if (!BROWSER_READY || !window.Twilio) { $("note").textContent = "Browser calling isn't available right now. Please use the phone number."; return; }
   setButton(false, "Connecting…", true); setState("Connecting", false);
   try {
@@ -209,7 +242,7 @@ async function start() {
     if (!r.ok) throw new Error(d.detail || "Could not start the call.");
     identity = d.identity; lastKey = "";
     device = new Twilio.Device(d.token, {codecPreferences: ["opus", "pcmu"], logLevel: "error"});
-    call = await device.connect();
+    call = await device.connect(currentBiz ? {params: {biz: currentBiz}} : {});
     call.on("accept", () => { setState("On the line", true); setButton(true, "Hang up"); $("controls").style.display = "flex";
                               $("chat").innerHTML = '<div class="placeholder">Swagat is saying hello…</div>'; });
     call.on("disconnect", ended); call.on("cancel", ended); call.on("reject", ended);
@@ -229,6 +262,39 @@ function ended() {
 }
 
 $("talk").addEventListener("click", () => { if (call) { call.disconnect(); } else { start(); } });
+
+const fmtHours = h => {
+  const days = ["monday","tuesday","wednesday","thursday","friday","saturday","sunday"], short = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];
+  const groups = []; days.forEach((d, i) => { const v = h[d]; const g = groups[groups.length - 1];
+    if (g && g.v === v) g.end = i; else groups.push({v, start: i, end: i}); });
+  return groups.map(g => `${short[g.start]}${g.end > g.start ? "–" + short[g.end] : ""} ${g.v === "closed" ? "closed" : g.v.replace("-", "–")}`).join(" · ");
+};
+
+document.querySelectorAll(".ex").forEach(b => b.addEventListener("click", () => { $("desc").value = b.dataset.ex; $("desc").focus(); }));
+$("build").addEventListener("click", async () => {
+  const text = $("desc").value.trim();
+  if (text.length < 10) { $("buildNote").textContent = "Describe the business first: name, services with prices, and opening hours."; return; }
+  $("build").disabled = true; $("buildLabel").textContent = "Setting it up…"; $("buildNote").textContent = "";
+  try {
+    const r = await fetch("/api/businesses", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({description: text})});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.detail || "Couldn't create it.");
+    const p = d.profile;
+    $("profile").innerHTML = `<h3>${esc(p.name)}</h3><div class="kind">${esc(p.type)}${p.address ? " · " + esc(p.address) : ""}</div>
+      <table>${p.services.map(s => `<tr><td>${esc(s.name)}</td><td>${s.minutes} min · ₹${Number(s.price).toLocaleString("en-IN")}</td></tr>`).join("")}</table>
+      <div class="hrs">🕘 ${esc(fmtHours(p.hours))}</div>
+      <button class="talk" id="talkMine" type="button"><span class="mic">🎙️</span><span>Talk to ${esc(p.name)}</span></button>`;
+    $("talkMine").addEventListener("click", () => {
+      if (call) return;
+      document.querySelector(".phone header").innerHTML = `<div class="mark" style="width:30px;height:30px;font-size:14px">${esc(p.name[0] || "S")}</div>
+        <div><b>${esc(p.name)}</b><small>${esc(p.services.slice(0, 3).map(s => s.name + " ₹" + s.price).join(" · "))}</small></div><span class="state" id="state">Ready</span>`;
+      $("chat").innerHTML = '<div class="placeholder">Connecting to your receptionist…</div>'; $("result").className = "result";
+      window.scrollTo({top: 0, behavior: "smooth"});
+      start(d.id);
+    });
+  } catch (e) { $("buildNote").textContent = e.message || String(e); }
+  $("build").disabled = false; $("buildLabel").textContent = "Create my receptionist";
+});
 $("hang").addEventListener("click", () => call && call.disconnect());
 $("mute").addEventListener("click", () => { if (!call) return; muted = !muted; call.mute(muted); $("mute").textContent = muted ? "Unmute" : "Mute"; });
 if (!BROWSER_READY) { setButton(false, "Talk to Swagat", true); $("note").textContent = "Browser calling isn't available right now. Please use the phone number."; }

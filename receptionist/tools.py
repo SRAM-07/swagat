@@ -35,6 +35,7 @@ class CallContext:
     confirm_required: bool = False
     turn: int = 0                       # caller turns so far (the agent counts them)
     proposed: dict = field(default_factory=dict)   # action key -> turn it was read back in
+    owner_notes: list = field(default_factory=list)  # live hints the owner whispered from the dashboard
     # Actions for the WebSocket loop to carry out after the reply is spoken.
     pending: list[dict] = field(default_factory=list)
     outcome: str | None = None

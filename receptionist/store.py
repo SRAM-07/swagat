@@ -148,6 +148,10 @@ class Store:
         )
         return rows[0]["customer_name"] if rows else None
 
+    def last_booking_for_phone(self, phone: str) -> dict | None:
+        rows = self._query("SELECT * FROM bookings WHERE phone=? ORDER BY created_at DESC LIMIT 1", (phone,))
+        return rows[0] if rows else None
+
     def get_booking(self, ref: str) -> dict | None:
         rows = self._query("SELECT * FROM bookings WHERE ref=?", (ref,))
         return rows[0] if rows else None

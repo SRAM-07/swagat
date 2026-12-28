@@ -87,6 +87,10 @@ PAGE = r"""<!DOCTYPE html>
   .msg small { display:block; font-size:10px; opacity:.6; margin-top:2px; }
   .callhead { display:flex; align-items:center; gap:8px; flex-wrap:wrap; width:100%; }
   .typing { align-self:flex-start; color:var(--muted); font-size:12px; }
+  .msg.owner { align-self:center; background:var(--warn-soft); color:var(--warn); font-size:12px; border-radius:10px; max-width:92%; }
+  .ownerctl { display:flex; gap:8px; padding:10px 18px 14px; border-top:1px solid var(--line); background:#fbfaf7; }
+  .ownerctl input { flex:1; min-width:0; padding:8px 12px; border:1px solid var(--line); border-radius:10px; }
+  .ownerctl .btn.ghost { font-size:13px; padding:6px 12px; }
 
   .row { display:flex; gap:12px; align-items:flex-start; padding:10px 0; border-top:1px solid var(--line); }
   .row:first-child { border-top:0; }
@@ -148,6 +152,11 @@ PAGE = r"""<!DOCTYPE html>
       <section class="card">
         <header><div class="callhead" id="callhead"><h2>Live call</h2></div></header>
         <div class="chat" id="chat"><div class="empty">No calls yet. Press “Call me” to try Swagat.</div></div>
+        <form class="ownerctl" id="ownerctl" style="display:none">
+          <input id="whisper" maxlength="300" placeholder="Whisper to Swagat, e.g. “offer 10% off today”" aria-label="Whisper an instruction to Swagat">
+          <button class="btn ghost" type="submit">Whisper</button>
+          <button class="btn" type="button" id="takeover" title="Connect the caller to your phone now">Take over</button>
+        </form>
         <details class="older" id="older" style="display:none"><summary>Earlier calls</summary><div class="body" id="oldcalls"></div></details>
       </section>
       <section class="card">
@@ -177,7 +186,7 @@ let serverOffset = 0;  // the server clock is in the salon's time zone; compare 
 const ago = iso => { const s = (Date.now() + serverOffset - dt(iso)) / 1000; if (s < 45) return "just now"; if (s < 3600) return Math.round(s / 60) + " min ago";
   if (s < 86400) return Math.round(s / 3600) + " h ago"; return dt(iso).toLocaleDateString("en-IN", {day:"numeric", month:"short"}); };
 const seen = new Set(); let first = true; let selected = null; let state = null; let lastChat = "", lastOlder = "";
-const openCalls = new Set();
+const openCalls = new Set(); let liveSid = null;
 const fresh = key => { const f = !first && !seen.has(key); seen.add(key); return f ? "new" : ""; };
 const who = p => p && p.startsWith("client:") ? "🌐 Web demo" : (p || "");
 const langBadge = l => l === "hindi" ? '<span class="badge hi">हिंदी</span>' : l ? '<span class="badge">EN</span>' : "";
@@ -255,11 +264,16 @@ function liveCall(d) {
   q("callhead").innerHTML = `<h2>${live ? "Live call" : "Last call"}</h2>
     ${live ? '<span class="pill live"><span class="dot"></span>On the line</span>' : `<span class="badge">${esc(c.outcome || "completed")}</span>`}
     ${langBadge(c.language)}<span class="when" style="margin-left:auto">${esc(who(c.phone))} · ${ago(c.started_at)}</span>`;
+  liveSid = live && (d.live || []).includes(c.call_sid) ? c.call_sid : null;
+  q("ownerctl").style.display = liveSid ? "flex" : "none";
+  q("takeover").style.display = d.can_takeover ? "" : "none";
   const key = c.call_sid + c.transcript.length + live;
   if (key !== lastChat) {
     lastChat = key;
     const chat = q("chat");
-    const bubbles = c.transcript.map(t => `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}<small>${t.role === "caller" ? "Caller" : "Swagat"} · ${time(t.at)}</small></div>`).join("");
+    const bubbles = c.transcript.map(t => t.role === "owner"
+      ? `<div class="msg owner">🤫 You whispered: ${esc(t.text)}</div>`
+      : `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}<small>${t.role === "caller" ? "Caller" : "Swagat"} · ${time(t.at)}</small></div>`).join("");
     const typing = live && c.transcript.length && c.transcript[c.transcript.length - 1].role === "caller" ? '<div class="typing">Swagat is replying…</div>' : "";
     chat.innerHTML = bubbles + typing || '<div class="empty">Connecting…</div>';
     chat.scrollTop = chat.scrollHeight;
@@ -273,7 +287,7 @@ function liveCall(d) {
     q("oldcalls").innerHTML = older.map(o => `<details class="oc" data-sid="${esc(o.call_sid)}" ${openCalls.has(o.call_sid) ? "open" : ""}>
       <summary><span class="chev">▸</span><span class="grow"><b>${esc(who(o.phone))}</b> · ${esc(o.outcome || "completed")} ${langBadge(o.language)}</span>
         <span class="when">${ago(o.started_at)} · ${o.transcript.length} lines</span></summary>
-      <div class="ocbody">${o.transcript.map(t => `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}<small>${t.role === "caller" ? "Caller" : "Swagat"} · ${time(t.at)}</small></div>`).join("")}</div>
+      <div class="ocbody">${o.transcript.map(t => t.role === "owner" ? `<div class="msg owner">🤫 ${esc(t.text)}</div>` : `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}<small>${t.role === "caller" ? "Caller" : "Swagat"} · ${time(t.at)}</small></div>`).join("")}</div>
     </details>`).join("");
   }
 }
@@ -368,6 +382,23 @@ q("callme").addEventListener("submit", async (e) => {
     msg.textContent = r.ok ? "Your phone will ring in a few seconds." : (d.detail || "Could not place the call.");
   } catch (err) { msg.textContent = "Could not reach the server."; }
   setTimeout(() => { btn.disabled = false; }, 8000);
+});
+
+q("ownerctl").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = q("whisper").value.trim();
+  if (!text || !liveSid) return;
+  q("whisper").value = "";
+  await fetch(`/api/calls/${encodeURIComponent(liveSid)}/whisper?token=` + encodeURIComponent(token), {
+    method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({text})});
+  refresh();
+});
+q("takeover").addEventListener("click", async () => {
+  if (!liveSid || !confirm("Connect this caller to your phone now?")) return;
+  q("takeover").disabled = true;
+  const r = await fetch(`/api/calls/${encodeURIComponent(liveSid)}/takeover?token=` + encodeURIComponent(token), {method: "POST"});
+  if (!r.ok) { const d = await r.json(); alert(d.detail || "Couldn't take over."); }
+  setTimeout(() => { q("takeover").disabled = false; }, 5000);
 });
 
 refresh(); setInterval(refresh, 2000);

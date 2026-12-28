@@ -87,3 +87,19 @@ class Notifier:
             ["Logged at", "Name", "Phone", "Urgent", "Message"],
             [m["created_at"], m["caller_name"], m["phone"], "yes" if m["urgent"] else "no", m["message"]],
         )
+
+
+class QuietNotifier:
+    """For demo sandboxes: never texts anyone and never writes to the sheet."""
+
+    def sms(self, to: str, body: str) -> None:
+        log.info("sandbox: SMS not sent to %s", to)
+
+    def sms_owner(self, body: str) -> None:
+        pass
+
+    def booking_changed(self, action: str, b: dict) -> None:
+        pass
+
+    def message_taken(self, m: dict) -> None:
+        pass

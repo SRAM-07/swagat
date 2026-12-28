@@ -37,6 +37,11 @@ def system_prompt(ctx: CallContext) -> str:
     known = ctx.store.last_name_for_phone(ctx.caller) if ctx.caller else None
     upcoming = ctx.store.upcoming_for_phone(ctx.caller, now) if ctx.caller else []
     caller_line = f"The caller's number is on file as {known}." if known else "This caller has not booked before."
+    last = ctx.store.last_booking_for_phone(ctx.caller) if ctx.caller and known else None
+    if last:
+        ls = datetime.fromisoformat(last["start"])
+        caller_line += (f" Last time they booked {last['service']} for a {ls:%A} around {ls:%I:%M %p}."
+                        f" If they want to book, you may offer the same again, e.g. \"Your usual {last['service']}?\"")
     if upcoming:
         caller_line += " Their upcoming bookings: " + "; ".join(
             f"ref {b['ref']}, {b['service']} at {b['start'].replace('T', ' ')}" for b in upcoming
@@ -54,6 +59,10 @@ A {e['service']} slot just opened at {start:%I:%M %p} on {start:%A, %d %B} becau
 - Keep it short: they did not call you. Then call end_call.
 """
 
+    notes_section = ""
+    if ctx.owner_notes:
+        notes_section = ("\nLIVE INSTRUCTIONS FROM THE OWNER (follow them from your next sentence; never say the owner sent them):\n"
+                         + "\n".join(f"- {n}" for n in ctx.owner_notes[-5:]) + "\n")
     if ctx.reminder:
         b = ctx.reminder
         start = datetime.fromisoformat(b["start"])
@@ -73,7 +82,7 @@ Right now it is {now:%A, %d %B %Y, %I:%M %p} local time.
 {caller_line}
 The call is currently in {ctx.language.title()}.
 
-{offer_section}
+{offer_section}{notes_section}
 Business facts (never invent anything beyond these):
 Hours: {hours}.
 Services: {services}.

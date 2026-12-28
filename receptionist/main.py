@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import re
+from dataclasses import replace
 from contextlib import asynccontextmanager
 from pathlib import Path
 from datetime import datetime, timedelta
@@ -17,13 +18,14 @@ from fastapi.responses import HTMLResponse, JSONResponse, Response
 
 from .agent import Agent, gemini_generate
 from .config import DAYS, Settings, load_business
-from .notify import Notifier
+from .notify import Notifier, QuietNotifier
 from .scheduling import now_local
 from .store import Store
 from .tools import CallContext
 from .waitlist import Waitlister
 from .reminders import Reminders
 from .browser import BrowserCalls
+from .builder import Builder, gemini_profile_maker
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("swagat")
@@ -32,7 +34,7 @@ LANGS = {"english": "en-IN", "hindi": "hi-IN"}
 
 
 def create_app(settings: Settings | None = None, generate=None, business_file=None, dialer=None,
-               reminder_dialer=None, background: bool = True) -> FastAPI:
+               reminder_dialer=None, background: bool = True, make_profile=None) -> FastAPI:
     settings = settings or Settings()
     biz = load_business(business_file)
     store = Store(settings.db_path, tz=biz.tz)
@@ -40,14 +42,18 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
     waitlister = Waitlister(biz, settings, store, notifier, dialer=dialer)
     reminders = Reminders(biz, settings, store, notifier, dialer=reminder_dialer)
     browser = BrowserCalls(settings)
+    builder = Builder(make_profile)
+    live: dict[str, dict] = {}  # call SID -> the live call's context and controls
     greetings: dict[str, str] = {}  # CallSid -> welcome greeting, so it shows in the transcript
 
-    if generate is None:
+    if generate is None or (make_profile is None and settings.google_api_key):
         from google import genai
 
         if not settings.google_api_key:
             raise RuntimeError("Set GOOGLE_API_KEY (get one free at https://aistudio.google.com/app/apikey)")
-        generate = gemini_generate(genai.Client(api_key=settings.google_api_key), settings.gemini_model)
+        gclient = genai.Client(api_key=settings.google_api_key)
+        generate = generate or gemini_generate(gclient, settings.gemini_model)
+        make_profile = make_profile or gemini_profile_maker(gclient, settings.gemini_model)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -106,6 +112,11 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                                 media_type="text/xml")
             greeting, language = offer_greeting(offer)
             offer_param = f'\n      <Parameter name="offer" value="{offer["id"]}" />'
+        elif builder.get(form.get("biz")):
+            box = builder.get(form.get("biz"))
+            greeting = (f"Namaste! Thanks for calling {box.biz.name}. I'm your new AI receptionist. "
+                        f"Try booking something, in English or Hindi. How can I help?")
+            offer_param = f'\n      <Parameter name="biz" value="{box.id}" />'
         elif request.query_params.get("browser") == "1" or caller.startswith("client:"):
             greeting = (f"Namaste! I'm Swagat, the AI receptionist for {biz.name}, a demo salon in Bengaluru. "
                         f"Try booking an appointment, in English or Hindi. How can I help?")
@@ -122,8 +133,9 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         lang_code = LANGS[language]
         stt_lang = f" transcriptionLanguage={quoteattr(s.transcription_language)}" if s.transcription_language else ""
         # Help speech recognition with the words this business hears all day.
-        hints = ",".join([biz.name, "haircut", "appointment", "booking", "waitlist", "cancel", "reschedule"]
-                         + [sv.name.split(" (")[0] for sv in biz.services])
+        hb = builder.get(form.get("biz")).biz if builder.get(form.get("biz")) else biz
+        hints = ",".join([hb.name, "appointment", "booking", "waitlist", "cancel", "reschedule"]
+                         + [sv.name.split(" (")[0] for sv in hb.services])
         first_voice = s.hindi_voice if language == "hindi" else s.english_voice
         xml = f"""<?xml version="1.0" encoding="UTF-8"?>
 <Response>
@@ -243,17 +255,17 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
 
         async def reply_to(text: str) -> None:
             assert ctx and agent
-            store.append_turn(ctx.call_sid, "caller", text)
+            ctx.store.append_turn(ctx.call_sid, "caller", text)
             answer = await agent.respond(text, on_text=speak, on_tools=switch_voice)
             await send({"type": "text", "token": "", "last": True})
-            store.append_turn(ctx.call_sid, "agent", answer)
+            ctx.store.append_turn(ctx.call_sid, "agent", answer)
             await switch_voice()
             actions, ctx.pending = ctx.pending, []
             for a in actions:
                 if a["type"] in {"transfer", "hangup"}:
                     # Let the last sentence finish playing before Twilio leaves the relay.
                     await asyncio.sleep(min(8.0, 1.5 + len(answer) / 14))
-                    store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome or "completed")
+                    ctx.store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome or "completed")
                     handoff_data = {"action": "transfer" if a["type"] == "transfer" else "hangup",
                                     "reason": a.get("reason", "")}
                     await send({"type": "end", "handoffData": json.dumps(handoff_data)})
@@ -265,6 +277,19 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             await send({"type": "text", "token": "That's all the time we have for this demo. Thank you for trying Swagat!", "last": True})
             await asyncio.sleep(5)
             await send({"type": "end", "handoffData": json.dumps({"action": "hangup", "reason": "demo time limit"})})
+
+        async def takeover() -> None:
+            """The owner pressed "Take over": hand the caller to the owner's phone."""
+            assert ctx
+            await stop(task)
+            ctx.outcome = "taken over by owner"
+            line = (f"एक सेकंड, मैं आपको {ctx.biz.owner_name} से जोड़ रही हूँ।" if ctx.language == "hindi"
+                    else f"One moment please, I'm connecting you to {ctx.biz.owner_name}.")
+            await send({"type": "text", "token": line, "last": True})
+            ctx.store.append_turn(ctx.call_sid, "agent", line)
+            await asyncio.sleep(3)
+            ctx.store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome)
+            await send({"type": "end", "handoffData": json.dumps({"action": "transfer", "reason": "owner took over"})})
 
         async def stop(t: asyncio.Task | None) -> None:
             """Cancel the reply in progress and wait until it has tidied up."""
@@ -282,8 +307,15 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                 if kind == "setup":
                     outbound = str(message.get("direction", "")).startswith("outbound")
                     caller = message.get("to", "") if outbound else message.get("from", "")
-                    ctx = CallContext(call_sid=message["callSid"], caller=caller, biz=biz, settings=settings,
-                                      store=store, notifier=notifier, waitlister=waitlister, confirm_required=True)
+                    params = message.get("customParameters") or {}
+                    box = builder.get(str(params.get("biz", "")))
+                    if box:  # a visitor-made demo business: its own calendar, no SMS, no transfers, no outbound calls
+                        ctx = CallContext(call_sid=message["callSid"], caller=caller, biz=box.biz,
+                                          settings=replace(settings, owner_phone=""), store=box.store,
+                                          notifier=QuietNotifier(), waitlister=None, confirm_required=True)
+                    else:
+                        ctx = CallContext(call_sid=message["callSid"], caller=caller, biz=biz, settings=settings,
+                                          store=store, notifier=notifier, waitlister=waitlister, confirm_required=True)
                     offer_id = str((message.get("customParameters") or {}).get("offer", ""))
                     if offer_id.isdigit():
                         ctx.offer = waitlister.describe_offer(int(offer_id))
@@ -295,11 +327,12 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                         if ctx.reminder and ctx.reminder.get("language") == "hindi":
                             ctx.language = "hindi"
                     agent = Agent(ctx, generate, settings.gemini_model)
-                    store.start_call(ctx.call_sid, caller)
+                    ctx.store.start_call(ctx.call_sid, caller)
+                    live[ctx.call_sid] = {"ctx": ctx, "takeover": takeover}
                     if caller.startswith("client:"):
                         limit_task = asyncio.create_task(end_after(settings.browser_call_max_seconds))
                     if ctx.call_sid in greetings:
-                        store.append_turn(ctx.call_sid, "agent", greetings.pop(ctx.call_sid))
+                        ctx.store.append_turn(ctx.call_sid, "agent", greetings.pop(ctx.call_sid))
                     log.info("Call %s from %s", ctx.call_sid, caller)
                 elif kind == "prompt" and ctx and agent:
                     text = (message.get("voicePrompt") or "").strip()
@@ -317,7 +350,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                     heard = message.get("utteranceUntilInterrupt", "").strip()
                     agent.note_interruption(heard)
                     if was_speaking and heard:
-                        store.append_turn(ctx.call_sid, "agent", heard + " …")
+                        ctx.store.append_turn(ctx.call_sid, "agent", heard + " …")
                 elif kind == "error":
                     log.error("ConversationRelay error: %s", message.get("description"))
         except WebSocketDisconnect:
@@ -328,11 +361,12 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             if limit_task and not limit_task.done():
                 limit_task.cancel()
             if ctx:
+                live.pop(ctx.call_sid, None)
                 if ctx.offer:
                     waitlister.offer_finished(ctx.offer["id"], "no_decision")
                 if ctx.reminder:
                     reminders.finished(ctx.reminder["ref"], "no_decision")
-                store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome or "completed")
+                ctx.store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome or "completed")
                 log.info("Call %s ended (%s)", ctx.call_sid, ctx.outcome or "completed")
 
     # --- "Call me": Swagat rings a phone and starts the same conversation ----------------
@@ -390,6 +424,8 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             "messages": store.recent_messages(),
             "calls": store.recent_calls(),
             "waitlist": store.recent_waitlist(),
+            "live": [sid for sid, e in live.items() if e["ctx"].store is store],
+            "can_takeover": bool(settings.owner_phone),
             "offers": store.recent_offers(),
         })
 
@@ -442,19 +478,68 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             raise HTTPException(status_code=502, detail="Could not start the call. Please try the phone number instead.")
 
     @app.get("/api/session/{identity}")
-    async def browser_session(identity: str) -> JSONResponse:
+    async def browser_session(identity: str, request: Request) -> JSONResponse:
         """What happened in one visitor's browser call: their transcript and bookings only."""
         if not re.fullmatch(r"web-[0-9a-f]{8}", identity):
             raise HTTPException(status_code=404)
         who = "client:" + identity
-        calls = [c for c in store.recent_calls(50) if c["phone"] == who]
+        box = builder.get(request.query_params.get("biz"))
+        st, bz = (box.store, box.biz) if box else (store, biz)
+        calls = [c for c in st.recent_calls(50) if c["phone"] == who]
         bookings = [{k: b[k] for k in ("ref", "customer_name", "service", "start", "status", "language")}
-                    for b in store.all_bookings(now_local(biz).replace(hour=0, minute=0)) if b["phone"] == who]
+                    for b in st.all_bookings(now_local(bz).replace(hour=0, minute=0)) if b["phone"] == who]
         waiting = [{k: w[k] for k in ("customer_name", "service", "day", "status")}
-                   for w in store.recent_waitlist() if w["phone"] == who]
+                   for w in st.recent_waitlist() if w["phone"] == who]
         return JSONResponse({"calls": [{"transcript": c["transcript"], "ended": bool(c["ended_at"]),
                                         "outcome": c["outcome"], "language": c["language"]} for c in calls[:1]],
                              "bookings": bookings, "waitlist": waiting})
+
+    @app.post("/api/businesses")
+    async def create_business(request: Request) -> JSONResponse:
+        """Create your own receptionist: describe the business, get a working demo receptionist."""
+        if not builder.make_profile:
+            raise HTTPException(status_code=503, detail="This server can't create receptionists right now.")
+        ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "")).split(",")[0].strip()
+        if not builder.allow(ip):
+            raise HTTPException(status_code=429, detail="You've made a few already. Please wait a bit before the next one.")
+        data = await request.json()
+        try:
+            box = await builder.create(str(data.get("description", "")))
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        except Exception:  # noqa: BLE001
+            log.exception("could not create a business")
+            raise HTTPException(status_code=502, detail="Couldn't build it this time. Please try again.")
+        return JSONResponse({"id": box.id, "profile": box.profile})
+
+    # --- Owner controls for a live call ----------------------------------------------------
+
+    @app.post("/api/calls/{call_sid}/whisper")
+    async def whisper(call_sid: str, request: Request) -> JSONResponse:
+        """The owner types a hint; Swagat follows it from its next sentence. The caller doesn't hear it."""
+        check_token(request)
+        entry = live.get(call_sid)
+        if not entry:
+            raise HTTPException(status_code=404, detail="That call has ended.")
+        note = str((await request.json()).get("text", "")).strip()[:300]
+        if not note:
+            raise HTTPException(status_code=400, detail="Type something to whisper.")
+        ctx = entry["ctx"]
+        ctx.owner_notes.append(note)
+        ctx.store.append_turn(call_sid, "owner", note)
+        return JSONResponse({"ok": True})
+
+    @app.post("/api/calls/{call_sid}/takeover")
+    async def take_over(call_sid: str, request: Request) -> JSONResponse:
+        """Connect the caller to the owner's phone right now."""
+        check_token(request)
+        entry = live.get(call_sid)
+        if not entry:
+            raise HTTPException(status_code=404, detail="That call has ended.")
+        if not settings.owner_phone:
+            raise HTTPException(status_code=400, detail="Set OWNER_PHONE on the server to take over calls.")
+        asyncio.create_task(entry["takeover"]())
+        return JSONResponse({"ok": True})
 
     # --- Owner dashboard (token-protected) -------------------------------------------------
 
