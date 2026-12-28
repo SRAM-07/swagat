@@ -87,6 +87,17 @@ def test_transfer_without_owner_phone_falls_back_to_message(ctx):
     assert ctx.store.recent_messages()[0]["urgent"] == 1
 
 
+def said(ws):
+    """Collect one streamed reply: text tokens until the one marked last."""
+    out = []
+    while True:
+        m = json.loads(ws.receive_text())
+        assert m["type"] == "text", m
+        out.append(m["token"])
+        if m["last"]:
+            return "".join(out)
+
+
 # --- end to end over the WebSocket, with a scripted stand-in for Gemini -----------------------
 
 def model_turn(*parts):
@@ -131,13 +142,13 @@ def test_full_call_books_in_hindi_and_hangs_up(settings, monkeypatch):
         ws.send_text(json.dumps({"type": "setup", "callSid": "CA9", "from": CALLER}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "मुझे haircut book करना है", "last": True}))
         assert json.loads(ws.receive_text()) == {"type": "language", "ttsLanguage": "hi-IN", "transcriptionLanguage": "hi-IN"}
-        assert "service" in json.loads(ws.receive_text())["token"]
+        assert "service" in said(ws)
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "men's haircut, kal shaam", "last": True}))
-        assert "पाँच" in json.loads(ws.receive_text())["token"]
+        assert "पाँच" in said(ws)
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "पाँच बजे, नाम Ravi", "last": True}))
-        assert "SMS" in json.loads(ws.receive_text())["token"]
+        assert "SMS" in said(ws)
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "बस, धन्यवाद", "last": True}))
-        assert json.loads(ws.receive_text())["token"] == "धन्यवाद!"
+        assert said(ws) == "धन्यवाद!"
         end = json.loads(ws.receive_text())
         assert end["type"] == "end" and json.loads(end["handoffData"])["action"] == "hangup"
 
@@ -191,7 +202,7 @@ def test_outbound_call_treats_dialled_number_as_caller(settings, monkeypatch):
         ws.send_text(json.dumps({"type": "setup", "callSid": "CAout", "from": "+17312510297", "to": CALLER,
                                  "direction": "outbound-api"}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "hi", "last": True}))
-        assert json.loads(ws.receive_text())["token"] == "Hello!"
+        assert said(ws) == "Hello!"
     assert client.get("/api/state").json()["calls"][0]["phone"] == CALLER
 
 
@@ -251,7 +262,7 @@ def test_cancellation_calls_waitlist_and_fills_the_slot(settings, monkeypatch):
         with client.websocket_connect("/ws") as ws:
             ws.send_text(json.dumps({"type": "setup", "callSid": sid, "from": caller, **(extra or {})}))
             ws.send_text(json.dumps({"type": "prompt", "voicePrompt": words, "last": True}))
-            return json.loads(ws.receive_text())["token"]
+            return said(ws)
 
     talk(CALLER, "CA1", "book 6pm")
     talk(PRIYA, "CA2", "6pm please, else waitlist")
@@ -347,7 +358,7 @@ def test_reminder_call_cancels_and_hands_the_slot_to_the_waitlist(settings, monk
         ws.send_text(json.dumps({"type": "setup", "callSid": "CArem", "from": "+17312510297", "to": CALLER,
                                  "direction": "outbound-api", "customParameters": {"reminder": ref}}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "मैं नहीं आ पाऊँगा", "last": True}))
-        assert "cancelled" in json.loads(ws.receive_text())["token"]
+        assert "cancelled" in said(ws)
     b = store.get_booking(ref)
     assert b["status"] == "cancelled" and b["reminder_status"] == "cancelled"
     assert offer_calls == ["+919800000005"]   # the freed slot went straight to the waitlist
@@ -369,3 +380,32 @@ def test_run_due_reminds_tomorrow_once_and_falls_back_to_sms(settings):
     assert store.get_booking(ref)["reminder_status"] == "no_answer"
     rem.finished(ref, "no_decision")                       # late callbacks change nothing
     assert store.get_booking(ref)["reminder_status"] == "no_answer"
+
+
+def test_replies_stream_in_pieces_and_history_stays_tidy(settings):
+    async def streaming(contents, config):
+        async def gen():
+            for piece in ["We have ", "five PM ", "and six PM free."]:
+                yield model_turn(text(piece))
+        return gen()
+
+    client = TestClient(create_app(settings, generate=streaming, background=False))
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CAs", "from": CALLER}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "any slots?", "last": True}))
+        tokens = []
+        while True:
+            m = json.loads(ws.receive_text())
+            tokens.append(m["token"])
+            if m["last"]:
+                break
+    assert tokens == ["We have ", "five PM ", "and six PM free.", ""]
+    transcript = client.get("/api/state").json()["calls"][0]["transcript"]
+    assert transcript[-1]["text"] == "We have five PM and six PM free."
+
+
+def test_merge_text_joins_streamed_pieces():
+    from receptionist.agent import _merge_text
+    parts = [text("Hi "), text("there"), call("end_call"), text("!")]
+    merged = _merge_text(parts)
+    assert [p.text for p in merged if p.text] == ["Hi there", "!"] and merged[1].function_call.name == "end_call"
