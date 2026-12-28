@@ -442,3 +442,48 @@ def test_bookings_need_a_yes_in_a_later_turn(ctx):
     ctx.turn = 3
     r = run_tool(ctx, "book_appointment", {**args, "customer_name": "Siddharth"})
     assert r["booked"] and r["name"] == "Siddharth"
+
+
+# --- browser demo ------------------------------------------------------------------------------
+
+def test_landing_page_and_browser_endpoints(settings, monkeypatch):
+    async def hello(contents, config):
+        return model_turn(text("Hello!"))
+
+    app = create_app(settings, generate=hello, background=False)
+    client = TestClient(app)
+    page = client.get("/").text
+    assert "Talk to Swagat" in page and "Glow Studio" in page and "const BROWSER_READY = false" in page
+    assert client.get("/static/twilio-voice.min.js").status_code == 200
+    # Not configured in tests: a clear 503, not a crash.
+    assert client.post("/api/browser-token").status_code == 503
+    assert client.get("/api/session/not-valid").status_code == 404
+
+    # A browser call: same relay path, demo greeting, and only that visitor's data is shown.
+    twiml = client.post("/twiml?browser=1", data={"From": "client:web-0a1b2c3d"}).text
+    assert "demo salon" in twiml
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CAweb", "from": "client:web-0a1b2c3d"}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "hi", "last": True}))
+        assert said(ws) == "Hello!"
+    session = client.get("/api/session/web-0a1b2c3d").json()
+    assert session["calls"][0]["transcript"][-1]["text"] == "Hello!"
+    assert client.get("/api/session/web-ffffffff").json()["calls"] == []
+
+
+def test_browser_tokens_are_rate_limited_and_scoped(settings):
+    from receptionist.browser import BrowserCalls
+
+    settings.twilio_account_sid, settings.twilio_auth_token = "AC" + "0" * 32, "token"
+    settings.browser_calls_per_ip_hour, settings.browser_calls_per_day = 2, 3
+    b = BrowserCalls(settings)
+    assert b.allow("1.1.1.1") is None and b.allow("1.1.1.1") is None
+    assert "wait" in b.allow("1.1.1.1")
+    assert b.allow("2.2.2.2") is None
+    assert "tomorrow" in b.allow("3.3.3.3")
+
+    b._app_sid, b._key = "AP" + "1" * 32, ("SK" + "2" * 32, "secret")  # skip the Twilio setup calls
+    import jwt
+    claims = jwt.decode(b.token()["token"], "secret", algorithms=["HS256"])
+    voice = claims["grants"]["voice"]
+    assert voice["outgoing"]["application_sid"] == b._app_sid and not voice.get("incoming", {}).get("allow")
