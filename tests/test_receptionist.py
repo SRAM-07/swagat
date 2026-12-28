@@ -587,3 +587,11 @@ def test_returning_callers_are_offered_their_usual(ctx):
                              start=datetime.combine(day, datetime.min.time()).replace(hour=11), minutes=15,
                              language="english", call_sid="x", is_free=lambda: True)
     assert "Your usual Beard trim?" in system_prompt(ctx)
+
+
+def test_real_setup_wires_gemini_into_the_builder(settings, monkeypatch):
+    """create_app() as main.py calls it: with only an API key, both chat and the builder use Gemini."""
+    settings.google_api_key = "test-key"
+    app = create_app(settings, background=False)
+    page = TestClient(app).post("/api/businesses", json={"description": "x"})
+    assert page.status_code == 400   # reached the builder (description too short), not "503 not configured"
