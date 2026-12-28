@@ -36,7 +36,7 @@ class Notifier:
     # --- SMS --------------------------------------------------------------
 
     def _send_sms_sync(self, to: str, body: str) -> None:
-        if not (self.s.send_sms and self._twilio and self.s.twilio_phone_number and to):
+        if not (self.s.send_sms and self._twilio and self.s.twilio_phone_number and to and to.startswith("+")):
             log.info("SMS skipped (not configured) to=%s body=%r", to, body)
             return
         try:

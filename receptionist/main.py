@@ -7,6 +7,7 @@ import json
 import logging
 import re
 from contextlib import asynccontextmanager
+from pathlib import Path
 from datetime import datetime, timedelta
 from html import escape
 from xml.sax.saxutils import quoteattr
@@ -22,6 +23,7 @@ from .store import Store
 from .tools import CallContext
 from .waitlist import Waitlister
 from .reminders import Reminders
+from .browser import BrowserCalls
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("swagat")
@@ -37,6 +39,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
     notifier = Notifier(settings)
     waitlister = Waitlister(biz, settings, store, notifier, dialer=dialer)
     reminders = Reminders(biz, settings, store, notifier, dialer=reminder_dialer)
+    browser = BrowserCalls(settings)
     greetings: dict[str, str] = {}  # CallSid -> welcome greeting, so it shows in the transcript
 
     if generate is None:
@@ -103,6 +106,9 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                                 media_type="text/xml")
             greeting, language = offer_greeting(offer)
             offer_param = f'\n      <Parameter name="offer" value="{offer["id"]}" />'
+        elif request.query_params.get("browser") == "1" or caller.startswith("client:"):
+            greeting = (f"Namaste! I'm Swagat, the AI receptionist for {biz.name}, a demo salon in Bengaluru. "
+                        f"Try booking an appointment, in English or Hindi. How can I help?")
         elif name:
             greeting = f"Namaste {name.split()[0]}, welcome back to {biz.name}! How can I help you today?"
         else:
@@ -212,6 +218,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         ctx: CallContext | None = None
         agent: Agent | None = None
         task: asyncio.Task | None = None
+        limit_task: asyncio.Task | None = None
 
         async def send(payload: dict) -> None:
             await ws.send_text(json.dumps(payload, ensure_ascii=False))
@@ -252,6 +259,13 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                     await send({"type": "end", "handoffData": json.dumps(handoff_data)})
                     return
 
+        async def end_after(seconds: int) -> None:
+            """Public browser demo calls are kept short."""
+            await asyncio.sleep(seconds)
+            await send({"type": "text", "token": "That's all the time we have for this demo. Thank you for trying Swagat!", "last": True})
+            await asyncio.sleep(5)
+            await send({"type": "end", "handoffData": json.dumps({"action": "hangup", "reason": "demo time limit"})})
+
         async def stop(t: asyncio.Task | None) -> None:
             """Cancel the reply in progress and wait until it has tidied up."""
             if t and not t.done():
@@ -282,6 +296,8 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                             ctx.language = "hindi"
                     agent = Agent(ctx, generate, settings.gemini_model)
                     store.start_call(ctx.call_sid, caller)
+                    if caller.startswith("client:"):
+                        limit_task = asyncio.create_task(end_after(settings.browser_call_max_seconds))
                     if ctx.call_sid in greetings:
                         store.append_turn(ctx.call_sid, "agent", greetings.pop(ctx.call_sid))
                     log.info("Call %s from %s", ctx.call_sid, caller)
@@ -309,6 +325,8 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         finally:
             if task and not task.done():
                 task.cancel()
+            if limit_task and not limit_task.done():
+                limit_task.cancel()
             if ctx:
                 if ctx.offer:
                     waitlister.offer_finished(ctx.offer["id"], "no_decision")
@@ -394,7 +412,52 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             raise HTTPException(status_code=404, detail="no active booking with that reference")
         return JSONResponse({"reminding": ref})
 
+    # --- Public "Talk to Swagat" page -----------------------------------------------------
+
     @app.get("/", response_class=HTMLResponse)
+    @app.get("/try", response_class=HTMLResponse)
+    async def landing() -> HTMLResponse:
+        from .landing import render_landing
+
+        return HTMLResponse(render_landing(biz, settings, browser_ready=browser.available and settings.browser_calls))
+
+    @app.get("/static/twilio-voice.min.js")
+    async def voice_sdk() -> Response:
+        path = Path(__file__).parent / "static" / "twilio-voice-2.19.2.min.js"
+        return Response(path.read_bytes(), media_type="application/javascript",
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+    @app.post("/api/browser-token")
+    async def browser_token(request: Request) -> JSONResponse:
+        if not (settings.browser_calls and browser.available):
+            raise HTTPException(status_code=503, detail="Browser calls are not set up on this server.")
+        ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "")).split(",")[0].strip()
+        reason = browser.allow(ip)
+        if reason:
+            raise HTTPException(status_code=429, detail=reason)
+        try:
+            return JSONResponse(await asyncio.to_thread(browser.token))
+        except Exception:  # noqa: BLE001
+            log.exception("could not create a browser token")
+            raise HTTPException(status_code=502, detail="Could not start the call. Please try the phone number instead.")
+
+    @app.get("/api/session/{identity}")
+    async def browser_session(identity: str) -> JSONResponse:
+        """What happened in one visitor's browser call: their transcript and bookings only."""
+        if not re.fullmatch(r"web-[0-9a-f]{8}", identity):
+            raise HTTPException(status_code=404)
+        who = "client:" + identity
+        calls = [c for c in store.recent_calls(50) if c["phone"] == who]
+        bookings = [{k: b[k] for k in ("ref", "customer_name", "service", "start", "status", "language")}
+                    for b in store.all_bookings(now_local(biz).replace(hour=0, minute=0)) if b["phone"] == who]
+        waiting = [{k: w[k] for k in ("customer_name", "service", "day", "status")}
+                   for w in store.recent_waitlist() if w["phone"] == who]
+        return JSONResponse({"calls": [{"transcript": c["transcript"], "ended": bool(c["ended_at"]),
+                                        "outcome": c["outcome"], "language": c["language"]} for c in calls[:1]],
+                             "bookings": bookings, "waitlist": waiting})
+
+    # --- Owner dashboard (token-protected) -------------------------------------------------
+
     @app.get("/dashboard", response_class=HTMLResponse)
     async def dashboard(request: Request) -> HTMLResponse:
         check_token(request)

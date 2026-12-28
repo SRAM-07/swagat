@@ -179,6 +179,7 @@ const ago = iso => { const s = (Date.now() + serverOffset - dt(iso)) / 1000; if 
 const seen = new Set(); let first = true; let selected = null; let state = null; let lastChat = "", lastOlder = "";
 const openCalls = new Set();
 const fresh = key => { const f = !first && !seen.has(key); seen.add(key); return f ? "new" : ""; };
+const who = p => p && p.startsWith("client:") ? "🌐 Web demo" : (p || "");
 const langBadge = l => l === "hindi" ? '<span class="badge hi">हिंदी</span>' : l ? '<span class="badge">EN</span>' : "";
 
 function kpis(d) {
@@ -253,7 +254,7 @@ function liveCall(d) {
   const live = !c.ended_at;
   q("callhead").innerHTML = `<h2>${live ? "Live call" : "Last call"}</h2>
     ${live ? '<span class="pill live"><span class="dot"></span>On the line</span>' : `<span class="badge">${esc(c.outcome || "completed")}</span>`}
-    ${langBadge(c.language)}<span class="when" style="margin-left:auto">${esc(c.phone)} · ${ago(c.started_at)}</span>`;
+    ${langBadge(c.language)}<span class="when" style="margin-left:auto">${esc(who(c.phone))} · ${ago(c.started_at)}</span>`;
   const key = c.call_sid + c.transcript.length + live;
   if (key !== lastChat) {
     lastChat = key;
@@ -270,7 +271,7 @@ function liveCall(d) {
   if (olderKey !== lastOlder) {
     lastOlder = olderKey;
     q("oldcalls").innerHTML = older.map(o => `<details class="oc" data-sid="${esc(o.call_sid)}" ${openCalls.has(o.call_sid) ? "open" : ""}>
-      <summary><span class="chev">▸</span><span class="grow"><b>${esc(o.phone)}</b> · ${esc(o.outcome || "completed")} ${langBadge(o.language)}</span>
+      <summary><span class="chev">▸</span><span class="grow"><b>${esc(who(o.phone))}</b> · ${esc(o.outcome || "completed")} ${langBadge(o.language)}</span>
         <span class="when">${ago(o.started_at)} · ${o.transcript.length} lines</span></summary>
       <div class="ocbody">${o.transcript.map(t => `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}<small>${t.role === "caller" ? "Caller" : "Swagat"} · ${time(t.at)}</small></div>`).join("")}</div>
     </details>`).join("");
@@ -288,7 +289,7 @@ function waitlist(d) {
   const waiting = d.waitlist.filter(w => w.status === "waiting").map(w =>
     `<div class="row ${fresh("w" + w.id)}"><div class="ico">⏳</div><div class="grow"><b>${esc(w.customer_name)}</b> is waiting ${langBadge(w.language)}
       <div class="when">${esc(w.service)} · ${dayLabel(w.day, today)}${w.earliest || w.latest ? " · " + esc(w.earliest || "open") + "–" + esc(w.latest || "close") : " · any time"}</div></div>
-      <div class="when">${esc(w.phone)}</div></div>`).join("");
+      <div class="when">${esc(who(w.phone))}</div></div>`).join("");
   q("waitlist").innerHTML = (offers || waiting) ? offers + waiting
     : '<div class="empty">Nobody waiting. When a time is full, Swagat offers callers the waitlist and calls them back automatically.</div>';
 }
@@ -313,7 +314,7 @@ function activity(d) {
 
 function messages(d) {
   q("messages").innerHTML = d.messages.length ? d.messages.map(m => `<div class="row ${fresh("m" + m.id)}"><div class="ico msg">✉️</div><div class="grow"><b>${esc(m.caller_name)}</b>
-    ${m.urgent ? '<span class="badge warn">urgent</span>' : ""}<div>${esc(m.message)}</div><div class="when">${esc(m.phone)}</div></div><div class="when">${ago(m.created_at)}</div></div>`).join("")
+    ${m.urgent ? '<span class="badge warn">urgent</span>' : ""}<div>${esc(m.message)}</div><div class="when">${esc(who(m.phone))}</div></div><div class="when">${ago(m.created_at)}</div></div>`).join("")
     : '<div class="empty">No messages.</div>';
 }
 

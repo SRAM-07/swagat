@@ -112,6 +112,14 @@ class Settings:
     reminders: bool = field(default_factory=lambda: _flag("REMINDERS", True))
     reminder_hour: int = field(default_factory=lambda: int(os.getenv("REMINDER_HOUR", "18")))
 
+    # Public "Talk to Swagat" browser demo.
+    browser_calls: bool = field(default_factory=lambda: _flag("BROWSER_CALLS", True))
+    browser_calls_per_day: int = field(default_factory=lambda: int(os.getenv("BROWSER_CALLS_PER_DAY", "60")))
+    browser_calls_per_ip_hour: int = field(default_factory=lambda: int(os.getenv("BROWSER_CALLS_PER_IP_HOUR", "6")))
+    browser_call_max_seconds: int = field(default_factory=lambda: int(os.getenv("BROWSER_CALL_MAX_SECONDS", "300")))
+    # Shown on the public page so visitors can also phone in.
+    public_phone_display: str = field(default_factory=lambda: os.getenv("PUBLIC_PHONE_DISPLAY", ""))
+
     db_path: str = field(default_factory=lambda: os.getenv("DB_PATH", "swagat.db"))
     dashboard_token: str = field(default_factory=lambda: os.getenv("DASHBOARD_TOKEN", ""))
 
