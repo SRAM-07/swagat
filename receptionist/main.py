@@ -51,8 +51,8 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         if not settings.google_api_key:
             raise RuntimeError("Set GOOGLE_API_KEY (get one free at https://aistudio.google.com/app/apikey)")
         gclient = genai.Client(api_key=settings.google_api_key)
-        generate = generate or gemini_generate(gclient, settings.gemini_model)
-        make_profile = make_profile or gemini_profile_maker(gclient, settings.gemini_model)
+        generate = generate or gemini_generate(gclient, settings.gemini_model, settings.gemini_fallbacks)
+        make_profile = make_profile or gemini_profile_maker(gclient, settings.gemini_model, settings.gemini_fallbacks)
     builder = Builder(make_profile)
 
     @asynccontextmanager

@@ -69,18 +69,22 @@ Description:
 \"\"\"{description}\"\"\""""
 
 
-def gemini_profile_maker(client, model: str) -> ProfileMaker:
+def gemini_profile_maker(client, model: str, fallbacks: list[str] | None = None) -> ProfileMaker:
+    models = [model] + [m for m in (fallbacks or []) if m and m != model]
+
     async def _make(description: str) -> dict:
         from google.genai import types
 
-        response = await client.aio.models.generate_content(
-            model=model,
+        from .agent import call_with_fallback
+
+        response = await call_with_fallback(models, lambda m: client.aio.models.generate_content(
+            model=m,
             contents=PROFILE_PROMPT.format(description=description),
             config=types.GenerateContentConfig(
                 response_mime_type="application/json", response_json_schema=PROFILE_SCHEMA, temperature=0.3,
                 max_output_tokens=1500,
             ),
-        )
+        ))
         return json.loads(response.text)
 
     return _make

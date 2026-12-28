@@ -196,23 +196,50 @@ class Agent:
                 return
 
 
-def gemini_generate(client, model: str) -> Generate:
+def _busy(e: Exception) -> bool:
+    """Overloaded or rate-limited: worth retrying, or trying another model."""
+    code = getattr(e, "code", None) or getattr(e, "status_code", None)
+    text = str(e).lower()
+    return code in (429, 500, 503, 504) or "unavailable" in text or "overloaded" in text or "high demand" in text
+
+
+async def call_with_fallback(models: list[str], fn):
+    """Call fn(model) on the first model; if Gemini is busy, retry once, then move to the next model."""
+    last: Exception | None = None
+    for i, model in enumerate(models):
+        for attempt in range(2 if i == 0 else 1):
+            try:
+                return await fn(model)
+            except Exception as e:  # noqa: BLE001
+                if i == 0 and not _busy(e):
+                    raise          # a real error with the main model: don't hide it
+                last = e           # busy, or a backup model that isn't available: keep going
+                log.warning("Gemini %s busy (%s), %s", model, str(e)[:80], "retrying" if attempt == 0 and i == 0 else "trying next model")
+                await asyncio.sleep(0.4)
+    raise last  # type: ignore[misc]
+
+
+def gemini_generate(client, model: str, fallbacks: list[str] | None = None) -> Generate:
     """Streaming Gemini call: resolves to an async iterator of response chunks."""
     state = {"thinking_ok": True}
+    models = [model] + [m for m in (fallbacks or []) if m and m != model]
 
-    async def _generate(contents, config):
+    async def _one(m, contents, config):
         if not state["thinking_ok"]:
             config = config.model_copy(update={"thinking_config": None})
         try:
-            return await client.aio.models.generate_content_stream(model=model, contents=contents, config=config)
+            return await client.aio.models.generate_content_stream(model=m, contents=contents, config=config)
         except Exception as e:  # noqa: BLE001
             # Some models don't accept a thinking level; drop it once and carry on.
-            if state["thinking_ok"] and "thinking" in str(e).lower():
+            if state["thinking_ok"] and "thinking" in str(e).lower() and not _busy(e):
                 log.warning("model rejected the thinking setting, retrying without it: %s", e)
                 state["thinking_ok"] = False
                 return await client.aio.models.generate_content_stream(
-                    model=model, contents=contents, config=config.model_copy(update={"thinking_config": None}))
+                    model=m, contents=contents, config=config.model_copy(update={"thinking_config": None}))
             raise
+
+    async def _generate(contents, config):
+        return await call_with_fallback(models, lambda m: _one(m, contents, config))
 
     return _generate
 
