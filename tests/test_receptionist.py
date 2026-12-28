@@ -487,3 +487,103 @@ def test_browser_tokens_are_rate_limited_and_scoped(settings):
     claims = jwt.decode(b.token()["token"], "secret", algorithms=["HS256"])
     voice = claims["grants"]["voice"]
     assert voice["outgoing"]["application_sid"] == b._app_sid and not voice.get("incoming", {}).get("allow")
+
+
+# --- create your own receptionist ----------------------------------------------------------------
+
+def test_profiles_are_cleaned_and_bounded():
+    from receptionist.builder import clean_profile
+    p = clean_profile({"name": "  Smile   Dental ", "type": "dental clinic", "capacity": 99,
+                       "hours": {"monday": "9-18", "tuesday": "09:00 – 18:00", "sunday": "closed", "friday": "25-99"},
+                       "services": [{"name": "Cleaning", "minutes": 33, "price": 800}, {"name": "cleaning", "minutes": 10, "price": 1},
+                                    {"name": "Root canal", "minutes": 900, "price": -5}]})
+    assert p["name"] == "Smile Dental" and p["capacity"] == 10
+    assert p["hours"]["monday"] == "09:00-18:00" and p["hours"]["tuesday"] == "09:00-18:00"
+    assert p["hours"]["sunday"] == "closed" and p["hours"]["friday"] == "closed"
+    assert [s["name"] for s in p["services"]] == ["Cleaning", "Root canal"]
+    assert p["services"][0]["minutes"] == 35 and p["services"][1]["minutes"] == 240 and p["services"][1]["price"] == 0
+    assert clean_profile({"hours": {}})["hours"]["monday"] == "10:00-19:00"   # never always-closed
+
+
+def test_visitor_made_receptionist_takes_calls_in_its_own_sandbox(settings):
+    settings.owner_phone = "+919999999999"
+    profile = {"name": "Smile Dental", "type": "dental clinic", "address": "Koramangala",
+               "hours": {d: "09:00-18:00" for d in ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]},
+               "services": [{"name": "Cleaning", "minutes": 30, "price": 800}]}
+
+    async def make_profile(description):
+        assert "dental" in description.lower()
+        return profile
+
+    day = an_open_day(load_business()).isoformat()
+    configs = []
+    script = [model_turn(call("book_appointment", customer_name="Asha", service="Cleaning", date=day, time="10:00")),
+              model_turn(text("Cleaning at ten for Asha, shall I book?")),
+              model_turn(call("book_appointment", customer_name="Asha", service="Cleaning", date=day, time="10:00")),
+              model_turn(text("Booked!"))]
+
+    async def fake_generate(contents, config):
+        configs.append(config)
+        return script.pop(0)
+
+    app = create_app(settings, generate=fake_generate, background=False, make_profile=make_profile)
+    client = TestClient(app)
+    r = client.post("/api/businesses", json={"description": "Smile Dental in Koramangala, cleaning 800"})
+    assert r.status_code == 200
+    biz_id = r.json()["id"]
+    assert client.post("/api/businesses", json={"description": "too short"}).status_code == 400
+
+    twiml = client.post("/twiml?browser=1", data={"From": "client:web-00000001", "biz": biz_id}).text
+    assert "Smile Dental" in twiml and f'name="biz" value="{biz_id}"' in twiml
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CAbox", "from": "client:web-00000001",
+                                 "customParameters": {"biz": biz_id}}))
+        for words in ["cleaning tomorrow at 10, Asha", "yes"]:
+            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": words, "last": True}))
+            reply = said(ws)
+    assert reply == "Booked!"
+    assert "Smile Dental" in configs[0].system_instruction and "Glow Studio" not in configs[0].system_instruction
+    # The booking lives in the sandbox, not in the real salon's calendar.
+    assert client.get("/api/state").json()["bookings"] == []
+    session = client.get(f"/api/session/web-00000001?biz={biz_id}").json()
+    assert session["bookings"][0]["service"] == "Cleaning"
+    assert client.get("/api/session/web-00000001").json()["bookings"] == []
+
+
+# --- owner controls during a live call -----------------------------------------------------------
+
+def test_owner_can_whisper_and_take_over(settings, monkeypatch):
+    monkeypatch.setattr("receptionist.main.asyncio.sleep", _no_sleep)
+    settings.owner_phone = "+919999999999"
+    configs = []
+
+    async def fake_generate(contents, config):
+        configs.append(config)
+        return model_turn(text("Sure."))
+
+    client = TestClient(create_app(settings, generate=fake_generate, background=False))
+    with client.websocket_connect("/ws") as ws:
+        ws.send_text(json.dumps({"type": "setup", "callSid": "CAlive", "from": CALLER}))
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "how much is a facial?", "last": True}))
+        said(ws)
+        assert client.get("/api/state").json()["live"] == ["CAlive"]
+        assert client.post("/api/calls/CAlive/whisper", json={"text": "offer 10% off today"}).json() == {"ok": True}
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "ok", "last": True}))
+        said(ws)
+        assert "offer 10% off today" in configs[-1].system_instruction
+        assert client.post("/api/calls/CAlive/takeover").json() == {"ok": True}
+        assert "connecting you" in said(ws)
+        end = json.loads(ws.receive_text())
+        assert end["type"] == "end" and json.loads(end["handoffData"])["action"] == "transfer"
+    transcript = client.get("/api/state").json()["calls"][0]["transcript"]
+    assert any(t["role"] == "owner" for t in transcript)
+    assert client.post("/api/calls/CAlive/whisper", json={"text": "hi"}).status_code == 404   # call is over
+
+
+def test_returning_callers_are_offered_their_usual(ctx):
+    from receptionist.agent import system_prompt
+    day = an_open_day(ctx.biz)
+    ctx.store.create_booking(customer_name="Ravi", phone=CALLER, service="Beard trim",
+                             start=datetime.combine(day, datetime.min.time()).replace(hour=11), minutes=15,
+                             language="english", call_sid="x", is_free=lambda: True)
+    assert "Your usual Beard trim?" in system_prompt(ctx)
