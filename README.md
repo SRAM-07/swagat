@@ -7,6 +7,7 @@ Built for the **Twilio Voice AI Hackathon** (Track 1: The Voice AI Agent) with *
 ## Try it
 
 - **In your browser:** open the live page and press **Talk to Swagat**. It uses your microphone through the Twilio Voice JavaScript SDK and goes through exactly the same ConversationRelay path as a phone call.
+- **Watch it fill a slot:** on the same page, join a full salon's waitlist and cancel someone else's booking. Swagat notices, rings your browser by itself, and books you when you say yes, while a clock shows how long the slot stood empty.
 - **With your own business:** on the same page, describe any shop in a sentence ("Smile Dental, cleaning ₹800 30 min, open 9 to 6"). Gemini builds a receptionist for it in seconds and you can talk to it right away. Each one is a private sandbox with its own empty calendar.
 - **By phone:** call **+1 (731) 251-0297**.
 
@@ -55,6 +56,7 @@ Caller ──► Twilio number ──► POST /twiml ──► <ConversationRela
 - `receptionist/waitlist.py`: outbound offer calls that refill cancelled slots.
 - `receptionist/reminders.py`: day-before reminder calls with an SMS fallback.
 - `receptionist/builder.py`: "create your own receptionist": a description in, a safe, bounded business profile out.
+- `receptionist/guard.py`: spending limits, caller identity and the one-time keys that tie a WebSocket to a real call.
 - `receptionist/browser.py` and `landing.py`: the public page and "Talk to Swagat" browser calls.
 - `receptionist/static/`: the Twilio Voice JavaScript SDK (Apache-2.0, licence included).
 - `business.yaml`: everything about the business. Edit it to use Swagat for any shop.
@@ -80,7 +82,7 @@ Open `https://<PUBLIC_HOST>/dashboard?token=<DASHBOARD_TOKEN>` to watch calls li
 
 ### Or deploy free on Render
 
-In [Render](https://render.com), choose **New + → Blueprint**, pick this repo, and fill in the keys it asks for. Render sets the public host name automatically. Then set the Twilio webhook to `https://<your-app>.onrender.com/twiml`. Free Render apps sleep when idle, so open the dashboard once before calling to wake it up.
+In [Render](https://render.com), choose **New + → Blueprint**, pick this repo, and fill in the keys it asks for. Render sets the public host name automatically. Then set the Twilio webhook to `https://<your-app>.onrender.com/twiml`. Free Render apps sleep when idle, so have a free uptime service request `/health` every 10 minutes. The SQLite file on a free app is cleared by each deploy.
 
 Run the tests (no Twilio or Gemini needed, Gemini is replaced by a scripted stand-in):
 
@@ -96,9 +98,18 @@ pytest -q
 - "Is there parking?"
 - "I need to speak to the owner, it's about a bad haircut."
 
+## Safety
+
+- **Only Twilio can talk to it.** Webhooks and the call's WebSocket are checked against Twilio's signature, and each WebSocket also needs a one-time key handed out in that call's signed TwiML.
+- **Nothing is booked on a half-heard sentence.** If the caller cuts off most of the read-back, the pending booking is dropped and Swagat reads it out again before accepting a yes.
+- **It says it is an AI** in every greeting, inbound and outbound.
+- **Hidden numbers stay separate.** Callers who withhold their number never see each other's bookings.
+- **It has a budget.** Call length, calls at once, outbound calls and texts are capped, per day and per number.
+- **It fails politely.** If Gemini stops answering, Swagat apologises, then takes an urgent message for the owner and transfers the call or says goodbye. Silent callers are asked if they are still there.
+- **Known limit:** a caller is recognised by caller ID, which can be faked on the phone network. A shop with sensitive bookings should add a check such as a texted code.
+
 ## Notes
 
-- Requests to `/twiml` and `/handoff` are checked against Twilio's signature when `TWILIO_AUTH_TOKEN` is set.
 - SMS from a US Twilio number to Indian mobiles can be filtered by Indian carriers. Bookings are saved either way, and the SMS result is logged.
 - Swagat gives no medical, legal or financial advice and never discusses other customers.
 
