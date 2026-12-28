@@ -4,6 +4,13 @@ Swagat answers the phone for small Indian businesses (salons, clinics, coaching 
 
 Built for the **Twilio Voice AI Hackathon** (Track 1: The Voice AI Agent) with **Twilio ConversationRelay** and **Google Gemini**.
 
+## Try it
+
+- **In your browser:** open the live page and press **Talk to Swagat**. It uses your microphone through the Twilio Voice JavaScript SDK and goes through exactly the same ConversationRelay path as a phone call.
+- **By phone:** call **+1 (731) 251-0297**.
+
+The browser demo sets itself up: the server creates its own TwiML App and a signing key on first use. Calls are rate-limited and capped at five minutes.
+
 ## Why
 
 Most small shops in India miss calls while they are busy with a customer, and many callers are more comfortable in Hindi than English. A missed call is a lost booking. Swagat picks up every call, in the caller's language, and does the actual work instead of just answering questions.
@@ -44,6 +51,8 @@ Caller ──► Twilio number ──► POST /twiml ──► <ConversationRela
 - `receptionist/scheduling.py`: hours, capacity and free-slot logic.
 - `receptionist/waitlist.py`: outbound offer calls that refill cancelled slots.
 - `receptionist/reminders.py`: day-before reminder calls with an SMS fallback.
+- `receptionist/browser.py` and `landing.py`: the public page and "Talk to Swagat" browser calls.
+- `receptionist/static/`: the Twilio Voice JavaScript SDK (Apache-2.0, licence included).
 - `business.yaml`: everything about the business. Edit it to use Swagat for any shop.
 
 ## Run it
