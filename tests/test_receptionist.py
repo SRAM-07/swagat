@@ -121,6 +121,8 @@ def test_full_call_books_in_hindi_and_hangs_up(settings, monkeypatch):
         model_turn(call("check_availability", service="Haircut (men)", date=day)),
         model_turn(text("पाँच बजे और छह बजे खाली है।")),
         model_turn(call("book_appointment", customer_name="Ravi", service="Haircut (men)", date=day, time="17:00")),
+        model_turn(text("Ravi जी, कल पाँच बजे haircut, book कर दूँ?")),   # read-back required first
+        model_turn(call("book_appointment", customer_name="Ravi", service="Haircut (men)", date=day, time="17:00")),
         model_turn(text("हो गया! SMS आ रहा है।")),
         model_turn(text("धन्यवाद!"), call("end_call")),
         model_turn(text("धन्यवाद!")),
@@ -137,15 +139,19 @@ def test_full_call_books_in_hindi_and_hangs_up(settings, monkeypatch):
 
     twiml = client.post("/twiml", data={"From": CALLER, "CallSid": "CA9"}).text
     assert "ConversationRelay" in twiml and 'code="hi-IN"' in twiml and "wss://example.test/ws" in twiml
+    assert 'transcriptionLanguage="multi"' in twiml and "Chirp3-HD" in twiml
 
     with client.websocket_connect("/ws") as ws:
         ws.send_text(json.dumps({"type": "setup", "callSid": "CA9", "from": CALLER}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "मुझे haircut book करना है", "last": True}))
-        assert json.loads(ws.receive_text()) == {"type": "language", "ttsLanguage": "hi-IN", "transcriptionLanguage": "hi-IN"}
+        assert json.loads(ws.receive_text()) == {"type": "language", "ttsLanguage": "hi-IN"}  # STT stays "multi"
         assert "service" in said(ws)
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "men's haircut, kal shaam", "last": True}))
         assert "पाँच" in said(ws)
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "पाँच बजे, नाम Ravi", "last": True}))
+        assert "book कर दूँ" in said(ws)
+        assert client.get("/api/state").json()["bookings"] == []   # nothing booked before the yes
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "हाँ", "last": True}))
         assert "SMS" in said(ws)
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "बस, धन्यवाद", "last": True}))
         assert said(ws) == "धन्यवाद!"
@@ -154,7 +160,7 @@ def test_full_call_books_in_hindi_and_hangs_up(settings, monkeypatch):
 
     state = client.get("/api/state").json()
     assert state["bookings"][0]["customer_name"] == "Ravi" and state["bookings"][0]["language"] == "hindi"
-    assert state["calls"][0]["outcome"] == "booked" and len(state["calls"][0]["transcript"]) == 9
+    assert state["calls"][0]["outcome"] == "booked" and len(state["calls"][0]["transcript"]) == 11
     assert state["calls"][0]["transcript"][0]["role"] == "agent"  # the greeting is logged too
     # The prompt tells Gemini about the language switch on the next turn.
     assert "currently in Hindi" in seen_configs[-1].system_instruction
@@ -244,6 +250,8 @@ def test_cancellation_calls_waitlist_and_fills_the_slot(settings, monkeypatch):
     script = [
         # Ravi books the only chair at 18:00
         model_turn(call("book_appointment", customer_name="Ravi", service="Haircut (men)", date=day, time="18:00")),
+        model_turn(text("Haircut at six for Ravi, shall I book it?")),
+        model_turn(call("book_appointment", customer_name="Ravi", service="Haircut (men)", date=day, time="18:00")),
         model_turn(text("Booked.")),
         # Priya wants 18:00, it is full, she joins the waitlist (evening only)
         model_turn(call("join_waitlist", customer_name="Priya", service="Haircut (men)", date=day,
@@ -261,10 +269,13 @@ def test_cancellation_calls_waitlist_and_fills_the_slot(settings, monkeypatch):
     def talk(caller, sid, words, extra=None):
         with client.websocket_connect("/ws") as ws:
             ws.send_text(json.dumps({"type": "setup", "callSid": sid, "from": caller, **(extra or {})}))
-            ws.send_text(json.dumps({"type": "prompt", "voicePrompt": words, "last": True}))
-            return said(ws)
+            reply = None
+            for w in ([words] if isinstance(words, str) else words):
+                ws.send_text(json.dumps({"type": "prompt", "voicePrompt": w, "last": True}))
+                reply = said(ws)
+            return reply
 
-    talk(CALLER, "CA1", "book 6pm")
+    assert talk(CALLER, "CA1", ["book 6pm", "yes"]) == "Booked."
     talk(PRIYA, "CA2", "6pm please, else waitlist")
     talk(ANU, "CA3", "morning waitlist")
     assert dialled == []
@@ -326,6 +337,9 @@ def test_reminder_call_cancels_and_hands_the_slot_to_the_waitlist(settings, monk
     biz = load_business()
     day = an_open_day(biz)
     script = [
+        model_turn(text("Would you like to move it to another time, or cancel it?")),
+        model_turn(call("cancel_appointment", reference="REF")),
+        model_turn(text("Shall I cancel your six PM haircut?")),
         model_turn(call("cancel_appointment", reference="REF")),
         model_turn(text("No problem, I've cancelled it.")),
     ]
@@ -358,6 +372,11 @@ def test_reminder_call_cancels_and_hands_the_slot_to_the_waitlist(settings, monk
         ws.send_text(json.dumps({"type": "setup", "callSid": "CArem", "from": "+17312510297", "to": CALLER,
                                  "direction": "outbound-api", "customParameters": {"reminder": ref}}))
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "मैं नहीं आ पाऊँगा", "last": True}))
+        assert "move" in said(ws)
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "cancel", "last": True}))
+        assert "Shall I cancel" in said(ws)
+        assert store.get_booking(ref)["status"] == "booked"      # not before the yes
+        ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "haan", "last": True}))
         assert "cancelled" in said(ws)
     b = store.get_booking(ref)
     assert b["status"] == "cancelled" and b["reminder_status"] == "cancelled"
@@ -409,3 +428,17 @@ def test_merge_text_joins_streamed_pieces():
     parts = [text("Hi "), text("there"), call("end_call"), text("!")]
     merged = _merge_text(parts)
     assert [p.text for p in merged if p.text] == ["Hi there", "!"] and merged[1].function_call.name == "end_call"
+
+
+def test_bookings_need_a_yes_in_a_later_turn(ctx):
+    ctx.confirm_required = True
+    day = an_open_day(ctx.biz).isoformat()
+    args = {"customer_name": "Sriram", "service": "Facial", "date": day, "time": "15:00"}
+    ctx.turn = 1
+    assert run_tool(ctx, "book_appointment", args)["needs_confirmation"]
+    assert run_tool(ctx, "book_appointment", args)["needs_confirmation"]          # same turn: still no
+    ctx.turn = 2
+    assert run_tool(ctx, "book_appointment", {**args, "customer_name": "Siddharth"})["needs_confirmation"]  # changed
+    ctx.turn = 3
+    r = run_tool(ctx, "book_appointment", {**args, "customer_name": "Siddharth"})
+    assert r["booked"] and r["name"] == "Siddharth"
