@@ -7,6 +7,7 @@ Built for the **Twilio Voice AI Hackathon** (Track 1: The Voice AI Agent) with *
 ## Try it
 
 - **In your browser:** open the live page and press **Talk to Swagat**. It uses your microphone through the Twilio Voice JavaScript SDK and goes through exactly the same ConversationRelay path as a phone call.
+- **With your own business:** on the same page, describe any shop in a sentence ("Smile Dental, cleaning ₹800 30 min, open 9 to 6"). Gemini builds a receptionist for it in seconds and you can talk to it right away. Each one is a private sandbox with its own empty calendar.
 - **By phone:** call **+1 (731) 251-0297**.
 
 The browser demo sets itself up: the server creates its own TwiML App and a signing key on first use. Calls are rate-limited and capped at five minutes.
@@ -23,6 +24,8 @@ Most small shops in India miss calls while they are busy with a customer, and ma
 - **Books real slots.** Checks opening hours, service length, how many chairs are free and the booking window. It never offers a time it has not checked, and re-checks the slot at the moment of booking, so two callers cannot get the same chair.
 - **Knows returning callers.** Greets them by name and knows their upcoming bookings.
 - **Cancels and reschedules safely.** Callers can only change bookings made from their own number. A failed reschedule keeps the original booking.
+- **The owner can step in live.** While a call is happening, the dashboard lets the owner *whisper* an instruction ("offer 10% off today") that Swagat follows from its next sentence, or press *Take over* to be connected to the caller.
+- **Remembers regulars.** Returning callers are greeted by name and offered "your usual".
 - **Takes messages and transfers.** Messages (with an urgent flag) go to the owner by SMS. If the caller insists on a person, the call is transferred to the owner's phone.
 - **Natural, fast voice.** Replies are streamed sentence by sentence from Gemini, so the caller hears the first words almost at once. One female voice (Google Chirp 3 HD "Kore") speaks both Indian English and Hindi, and Deepgram nova-3 handles speech recognition.
 - **Handles interruptions.** If the caller talks over it, it stops, and remembers only what the caller actually heard.
@@ -51,6 +54,7 @@ Caller ──► Twilio number ──► POST /twiml ──► <ConversationRela
 - `receptionist/scheduling.py`: hours, capacity and free-slot logic.
 - `receptionist/waitlist.py`: outbound offer calls that refill cancelled slots.
 - `receptionist/reminders.py`: day-before reminder calls with an SMS fallback.
+- `receptionist/builder.py`: "create your own receptionist": a description in, a safe, bounded business profile out.
 - `receptionist/browser.py` and `landing.py`: the public page and "Talk to Swagat" browser calls.
 - `receptionist/static/`: the Twilio Voice JavaScript SDK (Apache-2.0, licence included).
 - `business.yaml`: everything about the business. Edit it to use Swagat for any shop.
