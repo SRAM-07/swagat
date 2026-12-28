@@ -622,3 +622,34 @@ def test_busy_gemini_retries_then_falls_back(monkeypatch):
 
     with pytest.raises(ValueError):
         aio.run(call_with_fallback(["main", "backup"], broken))
+
+
+def test_sandbox_has_its_own_dashboard_and_never_promises_sms(settings):
+    async def make_profile(description):
+        return {"name": "Smile Dental", "type": "dental clinic",
+                "hours": {d: "09:00-18:00" for d in ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]},
+                "services": [{"name": "Cleaning", "minutes": 30, "price": 800}]}
+
+    async def never(contents, config):
+        raise AssertionError
+
+    settings.dashboard_token = "secret"
+    client = TestClient(create_app(settings, generate=never, background=False, make_profile=make_profile))
+    biz_id = client.post("/api/businesses", json={"description": "Smile Dental cleaning 800"}).json()["id"]
+    box = client.app.state  # noqa: F841
+    assert client.get("/api/state").status_code == 401                         # the real dashboard needs the token
+    page = client.get(f"/dashboard?biz={biz_id}").text
+    assert "Smile Dental" in page and "const SANDBOX = true" in page
+    state = client.get(f"/api/state?biz={biz_id}").json()
+    assert state["business"] == "Smile Dental" and state["sandbox"] and not state["can_takeover"]
+    assert client.get("/api/state?biz=bdeadbeef").status_code == 401         # unknown sandbox: no way in
+
+    from receptionist.builder import Sandbox  # a booking from a web caller in a sandbox never claims an SMS
+    from receptionist.notify import QuietNotifier
+    from receptionist.tools import CallContext
+    sb = Sandbox("b00000000", {"name": "X", "hours": {"monday": "09:00-18:00"}, "services": [{"name": "Cleaning", "minutes": 30, "price": 1}],
+                               "timezone": "Asia/Kolkata"})
+    ctx = CallContext("CA", "client:web-00000000", sb.biz, settings, sb.store, QuietNotifier())
+    day = next_open_days(sb.biz, now_local(sb.biz).date() + timedelta(days=1))[0].isoformat()
+    r = run_tool(ctx, "book_appointment", {"customer_name": "Ram", "service": "Cleaning", "date": day, "time": "10:00"})
+    assert r["booked"] and r["sms_sent_to_caller"] is False
