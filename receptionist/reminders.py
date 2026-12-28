@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from typing import Callable
 
 from .config import Business, Settings
+from .guard import DailyCap
 from .scheduling import now_local
 from .store import Store
 
@@ -29,7 +30,9 @@ Dialer = Callable[[str, str], str]
 
 
 class Reminders:
-    def __init__(self, biz: Business, settings: Settings, store: Store, notifier, dialer: Dialer | None = None):
+    def __init__(self, biz: Business, settings: Settings, store: Store, notifier, dialer: Dialer | None = None,
+                 cap: DailyCap | None = None):
+        self.cap = cap or DailyCap("calls", settings.outbound_calls_per_day, settings.outbound_calls_per_number)
         self.biz, self.settings, self.store, self.notifier = biz, settings, store, notifier
         self.dialer = dialer or self._twilio_dialer
         self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="reminders")
@@ -39,6 +42,9 @@ class Reminders:
         from twilio.rest import Client
 
         s = self.settings
+        if not to.startswith("+"):
+            raise ValueError("no phone number to call")
+        self.cap.use(to)
         call = Client(s.twilio_account_sid, s.twilio_auth_token).calls.create(
             to=to, from_=s.twilio_phone_number,
             url=f"https://{s.public_host}/twiml?reminder={ref}",

@@ -65,9 +65,13 @@ def _parse_hours(raw: dict) -> dict[str, tuple[time, time] | None]:
     return hours
 
 
-def load_business(path: str | Path | None = None) -> Business:
+def load_profile(path: str | Path | None = None) -> dict:
     path = Path(path or os.getenv("BUSINESS_FILE", Path(__file__).parent.parent / "business.yaml"))
-    return business_from_dict(yaml.safe_load(path.read_text(encoding="utf-8")))
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def load_business(path: str | Path | None = None) -> Business:
+    return business_from_dict(load_profile(path))
 
 
 def business_from_dict(data: dict) -> Business:
@@ -123,6 +127,19 @@ class Settings:
     browser_calls_per_day: int = field(default_factory=lambda: int(os.getenv("BROWSER_CALLS_PER_DAY", "60")))
     browser_calls_per_ip_hour: int = field(default_factory=lambda: int(os.getenv("BROWSER_CALLS_PER_IP_HOUR", "6")))
     browser_call_max_seconds: int = field(default_factory=lambda: int(os.getenv("BROWSER_CALL_MAX_SECONDS", "300")))
+    browser_calls_per_visitor: int = field(default_factory=lambda: int(os.getenv("BROWSER_CALLS_PER_VISITOR", "4")))
+
+    # Cost and abuse limits. Twilio credit has to last until judging ends.
+    phone_call_max_seconds: int = field(default_factory=lambda: int(os.getenv("PHONE_CALL_MAX_SECONDS", "600")))
+    max_live_calls: int = field(default_factory=lambda: int(os.getenv("MAX_LIVE_CALLS", "8")))
+    outbound_calls_per_day: int = field(default_factory=lambda: int(os.getenv("OUTBOUND_CALLS_PER_DAY", "60")))
+    outbound_calls_per_number: int = field(default_factory=lambda: int(os.getenv("OUTBOUND_CALLS_PER_NUMBER", "8")))
+    sms_per_day: int = field(default_factory=lambda: int(os.getenv("SMS_PER_DAY", "150")))
+    sms_per_number: int = field(default_factory=lambda: int(os.getenv("SMS_PER_NUMBER", "15")))
+    # Check Twilio's signature on the WebSocket handshake as well as on webhooks.
+    validate_ws_signature: bool = field(default_factory=lambda: _flag("VALIDATE_WS_SIGNATURE", True))
+    # If the caller says nothing for this long after Swagat finishes speaking, check they're still there.
+    silence_seconds: float = field(default_factory=lambda: float(os.getenv("SILENCE_SECONDS", "15")))
     # Shown on the public page so visitors can also phone in.
     public_phone_display: str = field(default_factory=lambda: os.getenv("PUBLIC_PHONE_DISPLAY", ""))
 

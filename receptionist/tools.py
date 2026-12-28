@@ -8,15 +8,20 @@ made from their own phone number.
 from __future__ import annotations
 
 import logging
+import re
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
 from .config import Business, Settings
+from .guard import can_ring
 from .notify import Notifier
 from .scheduling import check_slot, free_slots, is_free, next_open_days, now_local, opening_window
 from .store import Store
 
 log = logging.getLogger("swagat.tools")
+
+MAX_UPCOMING_PER_CALLER = 5   # one caller can't fill the whole calendar
 
 
 @dataclass
@@ -42,6 +47,12 @@ class CallContext:
 
 
 # --- helpers ----------------------------------------------------------------
+
+def clean_name(value: str) -> str:
+    """Names end up in texts, greetings and later prompts: keep letters only (any script), and keep it short."""
+    kept = "".join(c if unicodedata.category(c)[0] in "LM" or c in " .'-" else " " for c in str(value))
+    return re.sub(r"\s+", " ", kept).strip(" .'-")[:40].strip().title()
+
 
 def _parse_date(value: str, today: date) -> date:
     v = value.strip().lower()
@@ -102,6 +113,11 @@ def _confirmed(ctx: CallContext, key: tuple, read_back: str) -> dict | None:
     return {"done": False, "needs_confirmation": True,
             "instruction": f"Not done yet. Read this back and ask the caller to confirm: {read_back}. "
                            "Call again with the same details only after they say yes; if they change anything, use the new details."}
+
+
+def _texts(ctx: CallContext, number: str) -> bool:
+    """Whether this person really gets an SMS, so Swagat never promises one that isn't coming."""
+    return number.startswith("+") and not getattr(ctx.notifier, "quiet", False)
 
 
 def _owns(ctx: CallContext, b: dict | None) -> bool:
@@ -172,7 +188,12 @@ def book_appointment(ctx: CallContext, customer_name: str, service: str, date: s
     reason = check_slot(biz, ctx.store, start, svc.minutes, now)
     if reason:
         return {"booked": False, "reason": reason}
-    name = customer_name.strip().title()
+    name = clean_name(customer_name)
+    if not name:
+        return {"booked": False, "reason": "ask the caller for their name first"}
+    if len(ctx.store.upcoming_for_phone(ctx.caller, now)) >= MAX_UPCOMING_PER_CALLER:
+        return {"booked": False, "reason": f"this number already has {MAX_UPCOMING_PER_CALLER} upcoming bookings; "
+                                           "offer to change one of them or take a message"}
     ask = _confirmed(ctx, ("book", name.lower(), svc.name, start.isoformat()),
                      f"{svc.name} {_say_day(start.date(), now.date())} at {_say_time(start)} for {name}")
     if ask:
@@ -192,8 +213,7 @@ def book_appointment(ctx: CallContext, customer_name: str, service: str, date: s
                                  f"Ref {booking['ref']}. {biz.address}. Reply not monitored; call us to change.")
     ctx.notifier.sms_owner(f"New booking {booking['ref']}: {booking['customer_name']} ({ctx.caller}), {svc.name}, {when}")
     ctx.notifier.booking_changed("booked", booking)
-    texted = ctx.caller.startswith("+") and not getattr(ctx.notifier, "quiet", False)
-    return {"booked": True, **pub, "price_rupees": svc.price, "sms_sent_to_caller": texted}
+    return {"booked": True, **pub, "price_rupees": svc.price, "sms_sent_to_caller": _texts(ctx, ctx.caller)}
 
 
 def find_my_bookings(ctx: CallContext) -> dict:
@@ -239,15 +259,19 @@ def reschedule_appointment(ctx: CallContext, reference: str, new_date: str, new_
     if ask:
         return ask
     # Free the old slot first so moving within an overlapping window works, and restore it on failure.
-    ctx.store.cancel_booking(old["ref"])
-    needs_yes, ctx.confirm_required = ctx.confirm_required, False  # the caller already agreed to the move
-    try:
-        result = book_appointment(ctx, old["customer_name"], old["service"], new_date, new_time)
-    finally:
-        ctx.confirm_required = needs_yes
+    # Hold the calendar throughout, so nobody can take the old slot before we know the move worked.
+    with ctx.store.exclusive():
+        ctx.store.cancel_booking(old["ref"])
+        needs_yes, ctx.confirm_required = ctx.confirm_required, False  # the caller already agreed to the move
+        result: dict = {}
+        try:
+            result = book_appointment(ctx, old["customer_name"], old["service"], new_date, new_time)
+        finally:
+            ctx.confirm_required = needs_yes
+            if not result.get("booked"):
+                with ctx.store._tx() as conn:  # put the original booking back
+                    conn.execute("UPDATE bookings SET status='booked', cancelled_at=NULL WHERE ref=?", (old["ref"],))
     if not result.get("booked"):
-        with ctx.store._tx() as conn:  # put the original booking back
-            conn.execute("UPDATE bookings SET status='booked', cancelled_at=NULL WHERE ref=?", (old["ref"],))
         return {"rescheduled": False, "reason": result.get("reason") or result.get("error")}
     ctx.outcome = "rescheduled"
     if ctx.reminder and ctx.reminder["ref"] == old["ref"]:
@@ -274,7 +298,9 @@ def join_waitlist(ctx: CallContext, customer_name: str, service: str, date: str,
         return {"error": str(e)}
     if day < now.date() or not opening_window(biz, day):
         return {"joined": False, "reason": "we are not open that day"}
-    name = customer_name.strip()
+    if not can_ring(ctx.caller):
+        return {"joined": False, "reason": "the caller's number is hidden, so we can't call them back; offer another time or day"}
+    name = clean_name(customer_name)
     if not name or name.lower() in {"guest", "customer", "caller", "unknown", "sir", "madam"}:
         known = ctx.store.last_name_for_phone(ctx.caller)
         if not known:
@@ -289,7 +315,9 @@ def join_waitlist(ctx: CallContext, customer_name: str, service: str, date: str,
         window = f"between {earliest or 'opening'} and {latest or 'closing'}"
     return {"joined": True, "name": entry["customer_name"], "service": svc.name,
             "day": _say_day(day, now.date()), "window": window,
-            "promise": "we will phone this number automatically the moment a matching slot opens"}
+            "promise": ("we will ring them right here in the browser the moment a matching slot opens, "
+                        "as long as they keep this page open" if ctx.caller.startswith("client:")
+                        else "we will phone this number automatically the moment a matching slot opens")}
 
 
 def accept_offer(ctx: CallContext) -> dict:
@@ -308,6 +336,7 @@ def accept_offer(ctx: CallContext) -> dict:
     ctx.store.finish_offer(ctx.offer["id"], "accepted", booking_ref=booking["ref"])
     ctx.store.set_waitlist_status(entry["id"], "booked")
     ctx.outcome = "filled from waitlist"
+    ctx.waitlister.on_event("accepted")
     now = now_local(biz)
     when = start.strftime("%a %d %b, %I:%M %p")
     ctx.notifier.sms(entry["phone"], f"{biz.name}: {entry['service']} booked for {booking['customer_name']} on {when}. "
@@ -315,7 +344,7 @@ def accept_offer(ctx: CallContext) -> dict:
     ctx.notifier.sms_owner(f"Waitlist filled a cancelled slot: {booking['customer_name']} ({entry['phone']}), "
                            f"{entry['service']}, {when}. Ref {booking['ref']}")
     ctx.notifier.booking_changed("booked (waitlist)", booking)
-    return {"booked": True, **_public(booking, now.date())}
+    return {"booked": True, **_public(booking, now.date()), "sms_sent_to_caller": _texts(ctx, entry["phone"])}
 
 
 def decline_offer(ctx: CallContext, keep_on_waitlist: bool = True) -> dict:
@@ -337,7 +366,7 @@ def confirm_booking(ctx: CallContext) -> dict:
 
 
 def take_message(ctx: CallContext, caller_name: str, message: str, urgent: bool = False) -> dict:
-    m = ctx.store.add_message(caller_name=caller_name.strip(), phone=ctx.caller, message=message.strip(),
+    m = ctx.store.add_message(caller_name=clean_name(caller_name) or "Caller", phone=ctx.caller, message=message.strip()[:500],
                               urgent=urgent, call_sid=ctx.call_sid)
     ctx.outcome = ctx.outcome or "message"
     flag = "URGENT " if urgent else ""

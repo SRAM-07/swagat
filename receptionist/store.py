@@ -142,6 +142,10 @@ class Store:
             (phone, now.replace(tzinfo=None).isoformat()),
         )
 
+    def exclusive(self):
+        """Hold the calendar for a change that takes several steps (e.g. moving a booking)."""
+        return self._lock
+
     def last_name_for_phone(self, phone: str) -> str | None:
         rows = self._query(
             "SELECT customer_name FROM bookings WHERE phone=? ORDER BY created_at DESC LIMIT 1", (phone,)

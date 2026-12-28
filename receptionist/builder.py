@@ -5,7 +5,8 @@ A visitor describes their business in a sentence or two ("Smile Dental, Koramang
 bounds it, and the visitor can talk to their own receptionist straight away from the browser.
 
 Custom businesses are demo sandboxes: they live in memory with their own empty calendar, are
-forgotten after a while, and never place outbound calls.
+forgotten after a while, and never call or text a phone. Their waitlist can only ring a visitor's browser
+while it is open on our page, which is how visitors see Swagat fill a cancelled slot for themselves.
 """
 
 from __future__ import annotations
@@ -17,10 +18,12 @@ import secrets
 import threading
 import time
 from collections import OrderedDict, defaultdict, deque
+from datetime import datetime, timedelta
 from datetime import time as dtime
 from typing import Awaitable, Callable
 
 from .config import DAYS, Business, business_from_dict
+from .scheduling import next_open_days, now_local, opening_window
 from .store import Store
 
 log = logging.getLogger("swagat.builder")
@@ -153,10 +156,49 @@ class Sandbox:
         self.biz: Business = business_from_dict(profile)
         self.store = Store(":memory:", tz=self.biz.tz)
         self.created = time.time()
+        self.waitlister = None          # set by the server: rings the visitor's browser
+        self.demo: dict | None = None   # set for the "watch it fill a slot" demo
+        self.marks: dict[str, float] = {}  # event -> when it happened, for the demo's stopwatch
+
+    def mark(self, event: str) -> None:
+        self.marks.setdefault(event, time.time())
+
+
+# People already booked in the demo. Not real, and their "numbers" can't be dialled.
+DEMO_BOOKED = "Rohan"
+DEMO_OTHERS = ["Ananya", "Vikram", "Fatima"]
+
+
+def stage_demo(box: Sandbox, visitor: str, identity: str, language: str) -> dict:
+    """Set the scene: tomorrow evening is full, and the visitor is next on the waitlist for Rohan's slot."""
+    biz, store = box.biz, box.store
+    day = next_open_days(biz, now_local(biz).date() + timedelta(days=1))[0]
+    svc = max((s for s in biz.services if s.minutes <= 60), key=lambda s: s.price, default=biz.services[0])
+    open_at, close_at = opening_window(biz, day)
+    slot = min(datetime.combine(day, dtime(18, 0)), close_at - timedelta(minutes=svc.minutes))
+
+    def book(name: str, start: datetime) -> dict:
+        return store.create_booking(customer_name=name, phone=f"demo:{name.lower()}", service=svc.name, start=start,
+                                    minutes=svc.minutes, language="english", call_sid=None, is_free=lambda: True)
+
+    booked = book(DEMO_BOOKED, slot)
+    t = slot
+    for name in DEMO_OTHERS:
+        t -= timedelta(minutes=svc.minutes)
+        if t >= open_at:
+            book(name, t)
+    entry = store.add_waitlist(customer_name=visitor, phone="client:" + identity, service=svc.name, minutes=svc.minutes,
+                               day=day.isoformat(), earliest=None, latest=None, language=language)
+    box.demo = {"ref": booked["ref"], "identity": identity, "waitlist_id": entry["id"], "service": svc.name,
+                "price": svc.price, "minutes": svc.minutes, "start": slot.isoformat(), "booked_by": DEMO_BOOKED,
+                "visitor": visitor}
+    return box.demo
 
 
 class Builder:
-    def __init__(self, make_profile: ProfileMaker | None, per_ip_hour: int = 5):
+    def __init__(self, make_profile: ProfileMaker | None, per_ip_hour: int = 5, per_day: int = 200):
+        self.per_day = per_day
+        self._today: deque = deque()
         self.make_profile = make_profile
         self.per_ip_hour = per_ip_hour
         self._items: OrderedDict[str, Sandbox] = OrderedDict()
@@ -169,9 +211,12 @@ class Builder:
             q = self._per_ip[ip]
             while q and now - q[0] > 3600:
                 q.popleft()
-            if len(q) >= self.per_ip_hour:
+            while self._today and now - self._today[0] > 86400:
+                self._today.popleft()
+            if len(q) >= self.per_ip_hour or len(self._today) >= self.per_day:
                 return False
             q.append(now)
+            self._today.append(now)
             return True
 
     async def create(self, description: str) -> Sandbox:
@@ -180,8 +225,10 @@ class Builder:
         description = _clean_text(description, 1200)
         if len(description) < 10:
             raise ValueError("Tell me a little more: the business name, what you offer and your hours.")
-        profile = clean_profile(await self.make_profile(description))
-        box = Sandbox("b" + secrets.token_hex(4), profile)
+        return self.add(clean_profile(await self.make_profile(description)))
+
+    def add(self, profile: dict) -> Sandbox:
+        box = Sandbox("b" + secrets.token_hex(8), profile)
         with self._lock:
             self._items[box.id] = box
             now = time.time()
@@ -193,7 +240,7 @@ class Builder:
         return box
 
     def get(self, sid: str | None) -> Sandbox | None:
-        if not sid or not re.fullmatch(r"b[0-9a-f]{8}", sid):
+        if not sid or not re.fullmatch(r"b[0-9a-f]{8,32}", sid):
             return None
         with self._lock:
             return self._items.get(sid)

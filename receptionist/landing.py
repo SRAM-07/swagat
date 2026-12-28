@@ -109,14 +109,46 @@ PAGE = r"""<!DOCTYPE html>
   .profile td:last-child { text-align:right; color:var(--ink2); }
   .dashlink { display:inline-block; margin-top:14px; font-size:14px; font-weight:600; }
   .profile .hrs { font-size:13px; color:var(--ink2); margin-bottom:14px; }
+  .fill { display:grid; grid-template-columns:1fr 1.05fr; gap:32px; align-items:start; }
+  .todo { list-style:none; margin:0 0 20px; padding:0; display:grid; gap:10px; }
+  .todo li { display:flex; gap:12px; align-items:flex-start; color:var(--muted); font-size:16px; }
+  .todo li .n { flex:none; width:26px; height:26px; border-radius:50%; display:grid; place-items:center; font-size:13px; font-weight:700; background:#ece8df; color:var(--ink2); }
+  .todo li.now { color:var(--ink); font-weight:600; } .todo li.now .n { background:var(--accent); color:#fff; }
+  .todo li.done { color:var(--ink2); } .todo li.done .n { background:var(--ok-soft); color:var(--ok); }
+  .fields { display:flex; gap:10px; flex-wrap:wrap; margin-bottom:16px; }
+  .fields label { font-size:13px; color:var(--ink2); display:grid; gap:4px; }
+  .fields input, .fields select { font:inherit; font-size:15px; padding:9px 12px; border:1px solid var(--line); border-radius:12px; background:#fff; min-width:170px; }
+  .panel { background:var(--card); border:1px solid var(--line); border-radius:22px; overflow:hidden; box-shadow:0 12px 40px rgba(28,27,25,.07); }
+  .meter { padding:18px 22px; border-bottom:1px solid var(--line); display:flex; align-items:baseline; gap:12px; flex-wrap:wrap; }
+  .meter b { font-size:30px; letter-spacing:-.02em; font-variant-numeric:tabular-nums; }
+  .meter span { color:var(--ink2); }
+  .meter.lost { background:#fdeeee; } .meter.lost b { color:#a8261c; }
+  .meter.won { background:var(--ok-soft); } .meter.won b { color:var(--ok); }
+  .slots { padding:10px 22px; }
+  .slot { display:flex; gap:14px; align-items:center; padding:10px 12px; margin:6px 0; border-radius:12px; background:#f6f4ef; font-size:15px; }
+  .slot time { width:74px; color:var(--ink2); font-variant-numeric:tabular-nums; }
+  .slot.empty { background:#fff; outline:2px dashed #d98880; color:#a8261c; }
+  .slot.filled { background:var(--ok-soft); outline:2px solid var(--ok); }
+  .slot em { margin-left:auto; font-style:normal; font-size:13px; color:var(--ink2); }
+  .demochat { padding:6px 22px 18px; display:flex; flex-direction:column; gap:8px; max-height:260px; overflow:auto; }
+  .ringing { position:fixed; inset:0; background:rgba(28,27,25,.55); display:none; place-items:center; z-index:20; padding:20px; }
+  .ringing.show { display:grid; }
+  .ringcard { background:#fff; border-radius:28px; padding:32px 36px; text-align:center; width:min(380px, 100%); }
+  .ringcard .mark { width:72px; height:72px; border-radius:50%; font-size:30px; margin:0 auto 16px; animation:pulse 1.2s infinite; }
+  @keyframes pulse { 0% { box-shadow:0 0 0 0 rgba(200,86,27,.5); } 100% { box-shadow:0 0 0 24px rgba(200,86,27,0); } }
+  @media (prefers-reduced-motion: reduce) { .ringcard .mark, .talk.live .mic { animation:none; } }
+  .ringcard h3 { margin:0; font-size:22px; } .ringcard p { margin:6px 0 22px; color:var(--ink2); }
+  .ringcard div.row { display:flex; gap:12px; }
+  .ringcard button { flex:1; border:0; border-radius:99px; padding:14px; font:inherit; font-weight:600; cursor:pointer; color:#fff; }
+  .yes { background:var(--ok); } .no { background:#a8261c; }
   footer { padding:28px 0 48px; color:var(--muted); font-size:14px; border-top:1px solid var(--line); }
-  @media (max-width: 900px) { .hero, .build { grid-template-columns:1fr; gap:32px; } .cards, .steps { grid-template-columns:1fr; } nav .links { display:none; } }
+  @media (max-width: 900px) { .hero, .build, .fill { grid-template-columns:1fr; gap:32px; } .cards, .steps { grid-template-columns:1fr; } nav .links { display:none; } }
 </style>
 </head>
 <body>
 <div class="wrap">
   <nav><div class="mark">S</div><b>Swagat</b>
-    <div class="links"><a href="#yours">Try your business</a><a href="#different">What's different</a><a href="#how">How it works</a><a href="https://github.com/SRAM-07/swagat">GitHub</a></div>
+    <div class="links"><a href="#fill">Watch it fill a slot</a><a href="#yours">Try your business</a><a href="#different">What's different</a><a href="#how">How it works</a><a href="https://github.com/SRAM-07/swagat">GitHub</a></div>
   </nav>
 
   <div class="hero">
@@ -126,6 +158,7 @@ PAGE = r"""<!DOCTYPE html>
       <p class="lede">Swagat answers the phone in English or Hindi and books real appointments. When someone cancels, it <b>calls your waitlist by itself</b> until the slot is filled, and it phones customers the day before so they don't forget.</p>
       <div class="cta">
         <button class="talk" id="talk" type="button"><span class="mic">🎙️</span><span id="talkLabel">Talk to Swagat</span></button>
+        <a class="or" href="#fill">Watch it fill a slot ↓</a>
         <span class="or">{{PHONE_HTML}}</span>
       </div>
       <div class="note" id="note">Uses your microphone. Free, up to 5 minutes. {{BUSINESS}} is a demo salon, so book anything you like.</div>
@@ -150,6 +183,37 @@ PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 </div>
+
+<section class="band" id="fill"><div class="wrap">
+  <h2>Watch it fill a cancelled slot. You're the next customer.</h2>
+  <p class="sub">A salon's evening is full and you're on the waitlist. Cancel someone's booking and see what happens. Swagat will ring this page, so keep your sound on.</p>
+  <div class="fill">
+    <div>
+      <ol class="todo" id="todo">
+        <li class="now"><span class="n">1</span><span>Join the waitlist</span></li>
+        <li><span class="n">2</span><span>Someone cancels their booking</span></li>
+        <li><span class="n">3</span><span>Swagat rings you by itself. Answer it</span></li>
+        <li><span class="n">4</span><span>Say yes, and the slot is yours</span></li>
+      </ol>
+      <div class="fields" id="fillFields">
+        <label>Your first name<input id="fillName" maxlength="30" autocomplete="given-name" placeholder="e.g. Priya"></label>
+        <label>Swagat should speak<select id="fillLang"><option value="english">English</option><option value="hindi">हिंदी (Hindi)</option></select></label>
+      </div>
+      <button class="talk" id="fillBtn" type="button"><span class="mic">⏳</span><span id="fillLabel">Join the waitlist</span></button>
+      <div class="note" id="fillNote" role="status">Uses your microphone when you answer. Nothing is charged and nobody else is called.</div>
+    </div>
+    <div class="panel" aria-live="polite">
+      <div class="meter" id="meter"><b>Tomorrow evening</b><span>Join the waitlist to see the evening's bookings.</span></div>
+      <div class="slots" id="slots"></div>
+      <div class="demochat" id="demoChat"></div>
+    </div>
+  </div>
+</div></section>
+
+<div class="ringing" id="ringing" role="alertdialog" aria-labelledby="ringTitle"><div class="ringcard">
+  <div class="mark">S</div><h3 id="ringTitle">Swagat is calling you</h3><p id="ringText">A slot just opened.</p>
+  <div class="row"><button class="no" id="ringNo" type="button">Decline</button><button class="yes" id="ringYes" type="button">Answer</button></div>
+</div></div>
 
 <section class="band" id="yours"><div class="wrap">
   <h2>Try it with your own business</h2>
@@ -197,7 +261,7 @@ PAGE = r"""<!DOCTYPE html>
 const BROWSER_READY = {{BROWSER_READY}};
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-let device = null, call = null, identity = null, poll = null, muted = false, lastKey = "", currentBiz = null;
+let device = null, call = null, identity = null, poll = null, muted = false, lastKey = "", currentBiz = null, waiting = false, fill = null;
 const DEFAULT_HEADER = document.querySelector(".phone header").innerHTML;
 
 function setState(text, on) { $("state").textContent = text; $("state").className = "state" + (on ? " on" : ""); }
@@ -219,6 +283,7 @@ async function refreshSession() {
       $("chat").innerHTML = c.transcript.map(t => `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}</div>`).join("");
       $("chat").scrollTop = $("chat").scrollHeight;
     }
+    waiting = d.waitlist.some(w => w.status === "waiting");
     const live = d.bookings.filter(b => b.status === "booked");
     let html = "";
     live.forEach(b => {
@@ -232,7 +297,37 @@ async function refreshSession() {
   } catch (e) {}
 }
 
+function closeDevice() { if (device) { try { device.destroy(); } catch (e) {} device = null; } hideRing(); }
+function openDevice(token, ringText) {
+  closeDevice();
+  device = new Twilio.Device(token, {codecPreferences: ["opus", "pcmu"], logLevel: "error"});
+  device.on("incoming", c => showRing(c, ringText));
+  device.on("error", e => console.warn("Twilio device", e));
+}
+
+// Swagat is ringing this page (a waitlisted slot opened).
+let ringing = null;
+function hideRing() { ringing = null; $("ringing").className = "ringing"; }
+function showRing(c, text) {
+  ringing = c; $("ringText").textContent = text; $("ringing").className = "ringing show"; $("ringYes").focus();
+  c.on("cancel", hideRing); c.on("disconnect", hideRing); c.on("reject", hideRing);
+}
+$("ringNo").addEventListener("click", () => { const c = ringing; hideRing(); if (c) c.reject(); });
+$("ringYes").addEventListener("click", () => {
+  const c = ringing; if (!c) return;
+  $("ringing").className = "ringing"; call = c; ringing = null;
+  if (fill) { c.on("disconnect", () => { call = null; drawFill(); }); c.on("error", () => { call = null; drawFill(); }); }
+  else {
+    c.on("disconnect", ended); c.on("error", ended);
+    setState("On the line", true); setButton(true, "Hang up"); $("controls").style.display = "flex";
+    clearInterval(poll); poll = setInterval(refreshSession, 1500);
+  }
+  c.accept();
+  if (fill) drawFill();
+});
+
 async function start(bizId) {
+  if (fill) endFill();
   currentBiz = bizId || null;
   if (!currentBiz) document.querySelector(".phone header").innerHTML = DEFAULT_HEADER;
   if (!BROWSER_READY || !window.Twilio) { $("note").textContent = "Browser calling isn't available right now. Please use the phone number."; return; }
@@ -242,8 +337,9 @@ async function start(bizId) {
     const d = await r.json();
     if (!r.ok) throw new Error(d.detail || "Could not start the call.");
     identity = d.identity; lastKey = "";
-    device = new Twilio.Device(d.token, {codecPreferences: ["opus", "pcmu"], logLevel: "error"});
+    openDevice(d.token, "You asked for the waitlist, and a slot just opened.");
     call = await device.connect(currentBiz ? {params: {biz: currentBiz}} : {});
+    device.register().catch(() => {});  // so the waitlist can ring this page later
     call.on("accept", () => { setState("On the line", true); setButton(true, "Hang up"); $("controls").style.display = "flex";
                               $("chat").innerHTML = '<div class="placeholder">Swagat is saying hello…</div>'; });
     call.on("disconnect", ended); call.on("cancel", ended); call.on("reject", ended);
@@ -257,12 +353,87 @@ async function start(bizId) {
 
 function ended() {
   setState("Call ended", false); setButton(false, "Talk again"); $("controls").style.display = "none";
-  if (device) { try { device.destroy(); } catch (e) {} device = null; }
   call = null; muted = false; $("mute").textContent = "Mute";
-  setTimeout(() => { refreshSession(); clearInterval(poll); }, 2500);
+  const mine = device;
+  setTimeout(async () => {
+    await refreshSession(); clearInterval(poll);
+    if (device !== mine || call || ringing) return;      // something new already started
+    if (waiting) $("note").textContent = "You're on the waitlist. Keep this page open and Swagat will ring you here if the slot opens.";
+    else closeDevice();
+  }, 2500);
 }
 
 $("talk").addEventListener("click", () => { if (call) { call.disconnect(); } else { start(); } });
+
+// --- Watch it fill a slot --------------------------------------------------------------
+const FILL_NOTE = $("fillNote").textContent;
+const clock = iso => new Date(iso).toLocaleTimeString("en-IN", {hour:"numeric", minute:"2-digit"});
+const inr = n => "₹" + Number(n).toLocaleString("en-IN");
+function fillStep(n) { [...$("todo").children].forEach((li, i) => li.className = i < n ? "done" : i === n ? "now" : ""); }
+function fillButton(label, icon, disabled) { $("fillLabel").textContent = label; $("fillBtn").querySelector(".mic").textContent = icon; $("fillBtn").disabled = !!disabled; }
+function endFill() { if (fill) { clearInterval(fill.poll); clearInterval(fill.tick); } fill = null; }
+
+function drawFill() {
+  if (!fill) return;
+  const d = fill.data, s = d.status, seconds = Math.max(0, Math.round((Date.now() - fill.zero) / 1000));
+  const meter = $("meter"), took = d.seconds.accepted != null ? Math.round(d.seconds.accepted) : null;
+  const over = ["declined", "no_answer", "no_decision", "failed", "taken"].includes(s);
+  if (s === "ready") { meter.className = "meter"; meter.innerHTML = `<b>Fully booked</b><span>${esc(d.visitor)}, you're next on the waitlist for a ${esc(d.service.toLowerCase())}.</span>`; }
+  else if (s === "accepted") { meter.className = "meter won"; meter.innerHTML = `<b>${inr(d.price)} recovered in ${took}s</b><span>Nobody at the shop touched a phone.</span>`; }
+  else { meter.className = "meter lost"; meter.innerHTML = `<b>${inr(d.price)} empty</b><span>${over ? "The slot is still open." : `for ${seconds}s. Swagat is on it…`}</span>`; }
+  $("slots").innerHTML = d.rows.filter(r => r.status === "booked" || (r.slot && s !== "accepted")).map(r => r.status !== "booked"
+    ? `<div class="slot empty"><time>${clock(r.time)}</time><b>Empty</b><em>${esc(r.name)} cancelled</em></div>`
+    : `<div class="slot ${r.refilled ? "filled" : ""}"><time>${clock(r.time)}</time><b>${esc(r.name)}</b><em>${r.refilled ? "from the waitlist · #" + esc(d.ref) : esc(d.service)}</em></div>`).join("");
+  const chat = $("demoChat"), html = d.transcript.map(t => `<div class="msg ${t.role === "caller" ? "caller" : "agent"}">${esc(t.text)}</div>`).join("");
+  if (chat.dataset.n !== String(d.transcript.length)) { chat.innerHTML = html; chat.dataset.n = d.transcript.length; chat.scrollTop = chat.scrollHeight; }
+
+  if (s === "ready") { fillStep(1); fillButton(`Cancel ${d.booked_by}'s ${clock(d.start)} booking`, "✖"); }
+  else if (s === "accepted") { fillStep(4); fillButton(call ? "On the line…" : "Try it again", "↻", !!call); $("fillNote").textContent = `Freed, offered by phone and booked again in ${took} seconds.`; }
+  else if (over && !call) { fillStep(2); fillButton("Try it again", "↻");
+    $("fillNote").textContent = s === "declined" ? "You said no, so Swagat would now ring the next person on the waitlist."
+      : s === "failed" ? "The call couldn't be placed. Please try again."
+      : "That call ended without a yes, so Swagat would now ring the next person on the waitlist."; }
+  else { const on = d.seconds.answered != null; fillStep(on ? 3 : 2);
+    fillButton(on ? "On the line…" : "Swagat is calling you…", "📞", true);
+    $("fillNote").textContent = on ? "Say “yes”, or ask for a different time." : "Your browser is about to ring. You didn't press anything: Swagat noticed the free slot and picked up the phone."; }
+}
+
+async function pollFill() {
+  const f = fill; if (!f) return;
+  try {
+    const r = await fetch("/api/demo/" + f.id); if (!r.ok || fill !== f) return;
+    f.data = await r.json(); if (f.data.seconds.cancelled != null) f.zero = Date.now() - f.data.elapsed * 1000;
+    drawFill();
+    if (f.data.status === "accepted" && !call) { clearInterval(f.poll); clearInterval(f.tick); setTimeout(() => { if (fill === f && !call) closeDevice(); }, 1000); }
+  } catch (e) {}
+}
+
+async function joinFill() {
+  if (call) { $("fillNote").textContent = "Please finish the call you're on first."; return; }
+  if (!BROWSER_READY || !window.Twilio) { $("fillNote").textContent = "Browser calling isn't available right now. Please use the phone number above."; return; }
+  endFill(); fillStep(0); fillButton("Joining…", "⏳", true); $("fillNote").textContent = FILL_NOTE;
+  try {
+    const mic = await navigator.mediaDevices.getUserMedia({audio: true}); mic.getTracks().forEach(t => t.stop());
+    const r = await fetch("/api/demo", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({name: $("fillName").value, language: $("fillLang").value})});
+    const d = await r.json(); if (!r.ok) throw new Error(d.detail || "Could not start the demo.");
+    openDevice(d.token, `${d.booked_by}'s ${clock(d.start)} slot just opened.`);
+    await device.register();  // only cancel once we can really be rung
+    fill = {id: d.id, data: d, zero: Date.now()}; $("demoChat").innerHTML = ""; $("demoChat").dataset.n = ""; drawFill();
+  } catch (e) {
+    closeDevice(); fillButton("Join the waitlist", "⏳");
+    $("fillNote").textContent = e && (e.name === "NotAllowedError" || e.name === "NotFoundError") ? "Please allow microphone access, so you can answer when Swagat rings." : (e.message || String(e));
+  }
+}
+
+$("fillBtn").addEventListener("click", async () => {
+  if (!fill || fill.data.status !== "ready") return joinFill();
+  const f = fill; fillButton("Cancelling…", "✖", true);
+  const r = await fetch("/api/demo/" + f.id + "/cancel", {method: "POST"}); const d = await r.json();
+  if (!r.ok) { $("fillNote").textContent = d.detail || "Please try again."; endFill(); fillButton("Join the waitlist", "⏳"); return; }
+  f.data = d; f.zero = Date.now(); drawFill();
+  f.poll = setInterval(pollFill, 1000); f.tick = setInterval(drawFill, 500);
+});
+if (!BROWSER_READY) { fillButton("Join the waitlist", "⏳", true); $("fillNote").textContent = "Browser calling isn't available right now."; }
 
 const fmtHours = h => {
   const days = ["monday","tuesday","wednesday","thursday","friday","saturday","sunday"], short = ["Mon","Tue","Wed","Thu","Fri","Sat","Sun"];

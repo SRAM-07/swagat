@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 from .config import Settings
+from .guard import DailyCap, OverLimit
 
 log = logging.getLogger("swagat.notify")
 
@@ -18,6 +19,7 @@ class Notifier:
     def __init__(self, settings: Settings):
         self.s = settings
         self._pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="notify")
+        self._cap = DailyCap("texts", settings.sms_per_day, settings.sms_per_number)
         self._twilio = None
         self._sheet = None
         if settings.twilio_account_sid and settings.twilio_auth_token:
@@ -40,8 +42,11 @@ class Notifier:
             log.info("SMS skipped (not configured) to=%s body=%r", to, body)
             return
         try:
+            self._cap.use(to)
             msg = self._twilio.messages.create(from_=self.s.twilio_phone_number, to=to, body=body)
             log.info("SMS sent sid=%s to=%s", msg.sid, to)
+        except OverLimit as e:
+            log.warning("SMS to %s not sent: %s", to, e)
         except Exception:  # noqa: BLE001
             log.exception("SMS to %s failed", to)
 

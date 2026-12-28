@@ -32,6 +32,7 @@ class BrowserCalls:
         self._key: tuple[str, str] | None = None  # (sid, secret)
         self._per_ip: dict[str, deque] = defaultdict(deque)
         self._today: deque = deque()
+        self._per_visitor: dict[str, int] = defaultdict(int)
 
     @property
     def available(self) -> bool:
@@ -57,6 +58,14 @@ class BrowserCalls:
             q.append(now)
             day.append(now)
         return None
+
+    def may_call(self, caller: str) -> bool:
+        """A token stays valid for a while, so also limit how many calls one visitor can place with it."""
+        with self._lock:
+            if len(self._per_visitor) > 5000:
+                self._per_visitor.clear()
+            self._per_visitor[caller] += 1
+            return self._per_visitor[caller] <= self.s.browser_calls_per_visitor
 
     # --- Twilio setup ------------------------------------------------------------------
 
@@ -93,13 +102,14 @@ class BrowserCalls:
             log.info("browser calling ready (app %s)", self._app_sid)
 
     def token(self) -> dict:
-        """A 10-minute access token that can only place calls to Swagat."""
+        """A 30-minute access token: the visitor can call Swagat, and Swagat can ring them back
+        (that's how a visitor on the waitlist gets the call when a slot opens)."""
         from twilio.jwt.access_token import AccessToken
         from twilio.jwt.access_token.grants import VoiceGrant
 
         self._ensure()
-        identity = "web-" + secrets.token_hex(4)
+        identity = "web-" + secrets.token_hex(8)
         key_sid, key_secret = self._key
-        token = AccessToken(self.s.twilio_account_sid, key_sid, key_secret, identity=identity, ttl=600)
-        token.add_grant(VoiceGrant(outgoing_application_sid=self._app_sid, incoming_allow=False))
+        token = AccessToken(self.s.twilio_account_sid, key_sid, key_secret, identity=identity, ttl=1800)
+        token.add_grant(VoiceGrant(outgoing_application_sid=self._app_sid, incoming_allow=True))
         return {"token": token.to_jwt(), "identity": identity}
