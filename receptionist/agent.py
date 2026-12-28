@@ -21,6 +21,8 @@ MAX_TOOL_ROUNDS = 5
 # Tools that need a second model call before the caller hears anything: say a few words first.
 LOOKUP_TOOLS = {"check_availability", "find_my_bookings", "book_appointment", "cancel_appointment",
                 "reschedule_appointment", "join_waitlist", "accept_offer", "confirm_booking"}
+# Never hang up straight after one of these without telling the caller how it went.
+RESULT_TOOLS = LOOKUP_TOOLS | {"take_message", "decline_offer"}
 # How much of a read-back the caller must have heard for their "yes" to count. Most people say yes over the
 # final "shall I go ahead?", so the whole sentence isn't needed, but the service, day and time are.
 HEARD_ENOUGH = 0.7
@@ -154,6 +156,9 @@ class Agent:
         spoken: list[str] = []
         started = time.monotonic()
         filled = False
+        told = True      # has the caller heard the result of the last tool that did something?
+        self.ctx.say = ""
+        brief = "?" not in caller_text and len(caller_text.split()) <= 8   # a plain yes or no
         for round_no in range(MAX_TOOL_ROUNDS):
             parts: list[types.Part] = []
             t0 = time.monotonic()
@@ -185,18 +190,36 @@ class Agent:
             if not calls:
                 break
             # Nothing said yet and we're about to look something up: say a few words so the line isn't silent.
-            if not spoken and not filled and on_text and any(c.name in LOOKUP_TOOLS for c in calls):
+            if not spoken and not filled and on_text and any(
+                    c.name in LOOKUP_TOOLS and not (brief and c.name == "accept_offer") for c in calls):
                 filled = True
                 line = FILLER["hindi" if self.ctx.language == "hindi" else "english"]
                 spoken.append(line + " ")
                 await on_text(line + " ")
             results = []
+            if any(p.text and not p.thought for p in parts):
+                told = True
+            elif any(c.name in RESULT_TOOLS for c in calls):
+                told = False
             for call in calls:
                 result = await asyncio.to_thread(run_tool, self.ctx, call.name, dict(call.args or {}))
+                if call.name == "end_call" and not told and not (self.ctx.say and brief):
+                    # Never hang up on someone who is still waiting to hear if it worked.
+                    self.ctx.pending = [a for a in self.ctx.pending if a["type"] != "hangup"]
+                    result = {"error": "The caller hasn't heard the result yet. Tell them now with a short goodbye, "
+                                       "and call end_call in the same turn."}
                 results.append(types.Part.from_function_response(name=call.name, response={"result": result}, id=call.id))
             self.history.append(types.Content(role="user", parts=results))
             if on_tools:
                 await on_tools()
+            # Some results have one right thing to say. Saying it ourselves is instant and always accurate.
+            # A longer reply or a question may need more than that, so Gemini answers those.
+            if self.ctx.say and brief:
+                spoken.append(self.ctx.say)
+                self.history.append(types.Content(role="model", parts=[types.Part.from_text(text=self.ctx.say)]))
+                if on_text:
+                    await on_text(self.ctx.say)
+                break
             # Goodbye already said alongside end_call or transfer: no need for another model turn.
             if spoken and any(a["type"] in {"hangup", "transfer"} for a in self.ctx.pending):
                 break

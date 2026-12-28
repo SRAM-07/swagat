@@ -44,6 +44,8 @@ class CallContext:
     # Actions for the WebSocket loop to carry out after the reply is spoken.
     pending: list[dict] = field(default_factory=list)
     outcome: str | None = None
+    say: str = ""                       # a finished sentence for the caller, so Gemini needn't phrase it
+    settled: bool = False               # we called them, and got the answer we called for
 
 
 # --- helpers ----------------------------------------------------------------
@@ -344,6 +346,12 @@ def accept_offer(ctx: CallContext) -> dict:
     ctx.notifier.sms_owner(f"Waitlist filled a cancelled slot: {booking['customer_name']} ({entry['phone']}), "
                            f"{entry['service']}, {when}. Ref {booking['ref']}")
     ctx.notifier.booking_changed("booked (waitlist)", booking)
+    ref = ", ".join(str(booking["ref"]))
+    if ctx.language == "hindi":
+        ctx.say = f"हो गया! आपका {entry['service']} {hindi_when(start, now.date())} के लिए बुक है। आपका reference number {ref} है। मिलते हैं!"
+    else:
+        ctx.say = f"Done! Your {entry['service']} is booked for {_public(booking, now.date())["when"]}. Your reference is {ref}. See you then!"
+    ctx.settled = True
     return {"booked": True, **_public(booking, now.date()), "sms_sent_to_caller": _texts(ctx, entry["phone"])}
 
 
@@ -389,6 +397,14 @@ def switch_language(ctx: CallContext, language: str) -> dict:
         ctx.language = lang
         ctx.pending.append({"type": "language", "language": lang})
     return {"language": lang}
+
+
+def hindi_when(start: datetime, today: date) -> str:
+    """"कल शाम 6 बजे": how a time is said in Hindi."""
+    days = (start.date() - today).days
+    day = "आज" if days == 0 else "कल" if days == 1 else start.strftime("%d/%m")
+    part = "सुबह" if start.hour < 12 else "दोपहर" if start.hour < 16 else "शाम"
+    return f"{day} {part} {start.hour % 12 or 12}{f' बजकर {start.minute} मिनट' if start.minute else ' बजे'}"
 
 
 def end_call(ctx: CallContext) -> dict:

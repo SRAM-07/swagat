@@ -404,7 +404,8 @@ async function pollFill() {
     const r = await fetch("/api/demo/" + f.id); if (!r.ok || fill !== f) return;
     f.data = await r.json(); if (f.data.seconds.cancelled != null) f.zero = Date.now() - f.data.elapsed * 1000;
     drawFill();
-    if (f.data.status === "accepted" && !call) { clearInterval(f.poll); clearInterval(f.tick); setTimeout(() => { if (fill === f && !call) closeDevice(); }, 1000); }
+    const over = ["accepted", "declined", "no_answer", "no_decision", "failed", "taken"].includes(f.data.status);
+    if (over && !call) { clearInterval(f.poll); clearInterval(f.tick); setTimeout(() => { if (fill === f && !call) closeDevice(); }, 1000); }
   } catch (e) {}
 }
 

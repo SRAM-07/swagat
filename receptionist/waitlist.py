@@ -69,7 +69,7 @@ class Waitlister:
             url=f"https://{s.public_host}/twiml?{query}",
             status_callback=f"https://{s.public_host}/offer-status?{query}",
             status_callback_event=["completed"],
-            timeout=25, time_limit=300, **extra,
+            timeout=50 if in_browser else 25, time_limit=300, **extra,
         )
         return call.sid
 

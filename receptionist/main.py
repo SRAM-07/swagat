@@ -364,6 +364,12 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
 
         async def watch_silence(after: str) -> None:
             """If the caller goes quiet, check on them once, then say goodbye instead of holding the line."""
+            if ctx and ctx.settled:  # we called them and it's done: a short pause means they're done too
+                await timer(5 + len(after) / 13)
+                await say(in_language("Thank you, goodbye!", "धन्यवाद, नमस्ते!"))
+                await asyncio.sleep(3)
+                await finish("hangup", "all done", "completed")
+                return
             await timer(1 + len(after) / 14 + settings.silence_seconds)
             await say(in_language("Are you still there?", "क्या आप लाइन पर हैं?"))
             await timer(2 + settings.silence_seconds)
@@ -423,7 +429,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             for a in actions:
                 if a["type"] in {"transfer", "hangup"}:
                     # Let the last sentence finish playing before Twilio leaves the relay.
-                    await asyncio.sleep(min(8.0, 1.5 + len(answer) / 14))
+                    await asyncio.sleep(min(12.0, 1.5 + len(answer) / 13))
                     ctx.store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome or "completed")
                     handoff_data = {"action": "transfer" if a["type"] == "transfer" else "hangup",
                                     "reason": a.get("reason", "")}
