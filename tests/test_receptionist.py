@@ -121,9 +121,6 @@ def test_full_call_books_in_hindi_and_hangs_up(settings, monkeypatch):
         model_turn(call("check_availability", service="Haircut (men)", date=day)),
         model_turn(text("पाँच बजे और छह बजे खाली है।")),
         model_turn(call("book_appointment", customer_name="Ravi", service="Haircut (men)", date=day, time="17:00")),
-        model_turn(text("Ravi जी, कल पाँच बजे haircut, book कर दूँ?")),   # read-back required first
-        model_turn(call("book_appointment", customer_name="Ravi", service="Haircut (men)", date=day, time="17:00")),
-        model_turn(text("हो गया! SMS आ रहा है।")),
         model_turn(text("धन्यवाद!"), call("end_call")),
         model_turn(text("धन्यवाद!")),
     ]
@@ -149,7 +146,7 @@ def test_full_call_books_in_hindi_and_hangs_up(settings, monkeypatch):
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "men's haircut, kal shaam", "last": True}))
         assert "पाँच" in said(ws)
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "पाँच बजे, नाम Ravi", "last": True}))
-        assert "book कर दूँ" in said(ws)
+        assert "बुक कर दूँ" in said(ws)   # the read-back, said without asking Gemini again
         assert client.get("/api/state").json()["bookings"] == []   # nothing booked before the yes
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "हाँ", "last": True}))
         assert "SMS" in said(ws)
@@ -250,9 +247,6 @@ def test_cancellation_calls_waitlist_and_fills_the_slot(settings, monkeypatch):
     script = [
         # Ravi books the only chair at 18:00
         model_turn(call("book_appointment", customer_name="Ravi", service="Haircut (men)", date=day, time="18:00")),
-        model_turn(text("Haircut at six for Ravi, shall I book it?")),
-        model_turn(call("book_appointment", customer_name="Ravi", service="Haircut (men)", date=day, time="18:00")),
-        model_turn(text("Booked.")),
         # Priya wants 18:00, it is full, she joins the waitlist (evening only)
         model_turn(call("join_waitlist", customer_name="Priya", service="Haircut (men)", date=day,
                         earliest_time="17:00", latest_time="20:00")),
@@ -275,7 +269,7 @@ def test_cancellation_calls_waitlist_and_fills_the_slot(settings, monkeypatch):
                 reply = said(ws)
             return reply
 
-    assert talk(CALLER, "CA1", ["book 6pm", "yes"]) == "One moment. Booked."
+    assert talk(CALLER, "CA1", ["book 6pm", "yes"]) .startswith("Done! You're booked for ")
     talk(PRIYA, "CA2", "6pm please, else waitlist")
     talk(ANU, "CA3", "morning waitlist")
     assert dialled == []
@@ -339,9 +333,6 @@ def test_reminder_call_cancels_and_hands_the_slot_to_the_waitlist(settings, monk
     script = [
         model_turn(text("Would you like to move it to another time, or cancel it?")),
         model_turn(call("cancel_appointment", reference="REF")),
-        model_turn(text("Shall I cancel your six PM haircut?")),
-        model_turn(call("cancel_appointment", reference="REF")),
-        model_turn(text("No problem, I've cancelled it.")),
     ]
 
     async def fake_generate(contents, config):
@@ -374,10 +365,10 @@ def test_reminder_call_cancels_and_hands_the_slot_to_the_waitlist(settings, monk
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "मैं नहीं आ पाऊँगा", "last": True}))
         assert "move" in said(ws)
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "cancel", "last": True}))
-        assert "Shall I cancel" in said(ws)
+        assert "cancel कर दूँ?" in said(ws)
         assert store.get_booking(ref)["status"] == "booked"      # not before the yes
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "haan", "last": True}))
-        assert "cancelled" in said(ws)
+        assert "cancel हो गया" in said(ws)
     b = store.get_booking(ref)
     assert b["status"] == "cancelled" and b["reminder_status"] == "cancelled"
     assert offer_calls == ["+919800000005"]   # the freed slot went straight to the waitlist
@@ -518,8 +509,6 @@ def test_visitor_made_receptionist_takes_calls_in_its_own_sandbox(settings):
     day = an_open_day(load_business()).isoformat()
     configs = []
     script = [model_turn(call("book_appointment", customer_name="Asha", service="Cleaning", date=day, time="10:00")),
-              model_turn(text("Cleaning at ten for Asha, shall I book?")),
-              model_turn(call("book_appointment", customer_name="Asha", service="Cleaning", date=day, time="10:00")),
               model_turn(text("Booked!"))]
 
     async def fake_generate(contents, config):
@@ -541,7 +530,7 @@ def test_visitor_made_receptionist_takes_calls_in_its_own_sandbox(settings):
         for words in ["cleaning tomorrow at 10, Asha", "yes"]:
             ws.send_text(json.dumps({"type": "prompt", "voicePrompt": words, "last": True}))
             reply = said(ws)
-    assert reply == "One moment. Booked!"
+    assert reply.startswith("Done! You're booked for ")
     assert "Smile Dental" in configs[0].system_instruction and "Glow Studio" not in configs[0].system_instruction
     # The booking lives in the sandbox, not in the real salon's calendar.
     assert client.get("/api/state").json()["bookings"] == []
@@ -981,3 +970,122 @@ def test_never_hangs_up_before_the_caller_hears_the_result(settings):
     assert "passed that on" in answer and [a["type"] for a in ctx.pending] == ["hangup"]
     now = datetime(2026, 12, 28, 18, 30)
     assert hindi_when(now + timedelta(days=1), now.date()) == "कल शाम 6 बजकर 30 मिनट"
+
+
+# --- Speed ----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("words, yes", [
+    ("Yes.", True), ("yes please, book it", True), ("Haan ji", True), ("हाँ, बुक कर दीजिए।", True), ("ठीक है", True), ("go ahead", True),
+    ("yes but at six", False), ("no", False), ("yes, and a facial", False), ("haan?", False), ("don't book it", False), ("नहीं", False),
+    ("book it for Sunday", False), ("", False), ("please", False),
+])
+def test_only_a_plain_yes_skips_gemini(words, yes):
+    from receptionist.agent import is_plain_yes
+    assert is_plain_yes(words) is yes
+
+
+def _agent(settings, script, **ctx):
+    from receptionist.agent import Agent
+    from receptionist.tools import CallContext
+
+    async def generate(contents, config):
+        return script.pop(0)
+
+    c = CallContext(call_sid="CA1", caller=CALLER, biz=load_business(), settings=settings, store=Store(settings.db_path),
+                    notifier=Notifier(settings), confirm_required=True, **ctx)
+    return Agent(c, generate, "m"), c
+
+
+def test_yes_after_the_read_back_books_without_another_model_call(settings):
+    import asyncio
+    day = an_open_day(load_business()).isoformat()
+    args = dict(customer_name="Ravi", service="Haircut (men)", date=day, time="17:00")
+    agent, ctx = _agent(settings, [model_turn(call("book_appointment", **args))])
+    assert "men's haircut" in asyncio.run(agent.respond("5 pm, Ravi")) and not ctx.store.upcoming_for_phone(CALLER, datetime(2000, 1, 1))
+    assert "Your reference is" in asyncio.run(agent.respond("yes please"))
+    assert len(ctx.store.upcoming_for_phone(CALLER, datetime(2000, 1, 1))) == 1
+    assert [c.role for c in agent.history][-2:] == ["user", "model"]
+
+
+def test_a_yes_to_an_unheard_or_older_read_back_books_nothing(settings):
+    import asyncio
+    day = an_open_day(load_business()).isoformat()
+    args = dict(customer_name="Ravi", service="Haircut (men)", date=day, time="17:00")
+    agent, ctx = _agent(settings, [model_turn(call("book_appointment", **args)), model_turn(text("Sorry, which time?"))])
+    asyncio.run(agent.respond("5 pm, Ravi"))
+    agent.note_interruption("So that's a")
+    assert asyncio.run(agent.respond("yes")) == "Sorry, which time?"
+    assert not ctx.store.upcoming_for_phone(CALLER, datetime(2000, 1, 1))
+
+    agent, ctx = _agent(settings, [model_turn(call("book_appointment", **args)), model_turn(text("Yes, there is parking.")),
+                                   model_turn(text("Shall I book it?"))])
+    asyncio.run(agent.respond("5 pm, Ravi"))
+    asyncio.run(agent.respond("is there parking?"))
+    assert asyncio.run(agent.respond("okay")) == "Shall I book it?"       # that okay was about the parking
+    assert not ctx.store.upcoming_for_phone(CALLER, datetime(2000, 1, 1))
+
+
+def test_a_slow_model_is_covered_by_a_word_and_a_second_model(settings, monkeypatch):
+    import asyncio
+    from receptionist import agent as ag
+    monkeypatch.setattr(ag, "ACK_AFTER", 0.02)
+    a, _ = _agent(settings, [])
+    heard = []
+
+    async def slow(contents, config):
+        await asyncio.sleep(0.1)
+        return model_turn(text("We open at ten."))
+
+    async def hear(t):
+        heard.append(t)
+
+    a.generate = slow
+    asyncio.run(a.respond("when do you open?", on_text=hear))
+    assert heard[0].strip() in ag.ACK["english"] and heard[-1] == "We open at ten."
+
+    asked = []
+
+    async def fn(model):
+        asked.append(model)
+        await asyncio.sleep(1 if model == "main" else 0.01)
+        return model
+
+    assert asyncio.run(ag.fastest(["main", "spare"], fn, 0.02)) == "spare" and asked == ["main", "spare"]
+    asked.clear()
+    assert asyncio.run(ag.fastest(["quick", "spare"], fn, 0.5)) == "quick" and asked == ["quick"]
+
+
+# --- Practice calls -------------------------------------------------------------------------------
+
+def test_practice_calls_are_judged_by_the_calendar(settings):
+    import asyncio
+    from datetime import timedelta
+    from receptionist.scheduling import now_local
+    from receptionist.selftest import CALLS, run_call
+    biz = load_business()
+    day = (now_local(biz).date() + timedelta(days=1)).isoformat()
+    first = CALLS[0]                                  # a men's haircut tomorrow at eleven
+
+    def brain(time_booked):
+        script = [model_turn(text("That's free. May I have your name?")),
+                  model_turn(call("book_appointment", customer_name="Priya", service="Haircut (men)", date=day, time=time_booked)),
+                  model_turn(text("Goodbye!"), call("end_call"))]
+
+        async def generate(contents, config):
+            return script.pop(0)
+        return generate
+
+    good = asyncio.run(run_call(first, biz, settings, brain("11:00")))
+    assert good["passed"] and good["turns"] == 4 and "reference" in good["transcript"][5][1]
+    bad = asyncio.run(run_call(first, biz, settings, brain("12:00")))
+    assert not bad["passed"] and "12:00" in bad["problem"]
+    assert len({(c.language, c.title) for c in CALLS}) == len(CALLS) >= 30
+
+
+def test_only_the_owner_can_start_practice_calls(secured):
+    async def generate(contents, config):
+        return model_turn(text("Hello."))
+
+    client = TestClient(create_app(secured, generate=generate, background=False))
+    assert client.post("/api/selftest").status_code == 401
+    assert client.get("/api/selftest").json()["done"] == 0 and "Practice calls" in client.get("/selftest").text
