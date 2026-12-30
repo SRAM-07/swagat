@@ -29,6 +29,7 @@ Most small shops in India miss calls while they are busy with a customer, and ma
 - **Remembers regulars.** Returning callers are greeted by name and offered "your usual".
 - **Takes messages and transfers.** Messages (with an urgent flag) go to the owner by SMS. If the caller insists on a person, the call is transferred to the owner's phone.
 - **Natural, fast voice.** Replies are streamed sentence by sentence from Gemini, so the caller hears the first words almost at once. One female voice (Google Chirp 3 HD "Kore") speaks both Indian English and Hindi, and Deepgram nova-3 handles speech recognition.
+- **Quick to answer.** A plain "yes" to a read-back is acted on at once, without another model call. Read-backs and confirmations are spoken by the server, so they are instant and always match the calendar. If Gemini is slow, Swagat says a short word and asks a second model at the same time.
 - **Handles interruptions.** If the caller talks over it, it stops, and remembers only what the caller actually heard.
 - **Confirms by SMS** with the booking reference and address.
 - **Live dashboard** for the owner: bookings, messages and full call transcripts, updating every few seconds.
@@ -56,6 +57,7 @@ Caller ──► Twilio number ──► POST /twiml ──► <ConversationRela
 - `receptionist/waitlist.py`: outbound offer calls that refill cancelled slots.
 - `receptionist/reminders.py`: day-before reminder calls with an SMS fallback.
 - `receptionist/builder.py`: "create your own receptionist": a description in, a safe, bounded business profile out.
+- `receptionist/selftest.py`: practice calls against the real model, judged by what ends up in the calendar.
 - `receptionist/guard.py`: spending limits, caller identity and the one-time keys that tie a WebSocket to a real call.
 - `receptionist/browser.py` and `landing.py`: the public page and "Talk to Swagat" browser calls.
 - `receptionist/static/`: the Twilio Voice JavaScript SDK (Apache-2.0, licence included).
@@ -89,6 +91,10 @@ Run the tests (no Twilio or Gemini needed, Gemini is replaced by a scripted stan
 ```bash
 pytest -q
 ```
+
+### Practice calls against the real model
+
+The unit tests replace Gemini. To see how the real model does, open the dashboard, press **Practice calls**, then **Run**. Thirty-two scripted callers (14 English, 10 Hindi, 8 Hinglish) book, change their minds, cancel, join the waitlist and try to trick it. A call passes only if the right thing is in the calendar at the end. Results, transcripts and reply times are public at `/selftest`. Speech recognition and the voice are not part of this test.
 
 ## Try saying
 
