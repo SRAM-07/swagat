@@ -121,6 +121,7 @@ PAGE = r"""<!DOCTYPE html>
 <div class="top">
   <div class="brand"><div class="mark">S</div><div><b>{{BUSINESS}}</b><span>Swagat AI receptionist</span></div></div>
   <span class="pill" id="status"><span class="dot"></span>Online</span>
+  <a id="practice" href="/selftest" style="color:inherit;font-size:14px">Practice calls</a>
   <form id="callme" class="callme">
     <input id="callto" type="tel" value="{{OWNER_PHONE}}" placeholder="+919876543210" aria-label="Phone number to call">
     <button class="btn" type="submit">📞 Call me</button>
@@ -174,6 +175,7 @@ PAGE = r"""<!DOCTYPE html>
 <script>
 const params = new URLSearchParams(location.search);
 const token = params.get("token") || "", bizId = params.get("biz") || "";
+if (token) document.getElementById("practice").href = "/selftest?token=" + encodeURIComponent(token);
 const SANDBOX = {{SANDBOX}};
 const qs = () => bizId ? "biz=" + encodeURIComponent(bizId) : "token=" + encodeURIComponent(token);
 const q = s => document.getElementById(s);

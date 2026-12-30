@@ -22,6 +22,7 @@ from .agent import Agent, gemini_generate
 from .config import DAYS, Settings, load_business, load_profile
 from .notify import Notifier, QuietNotifier
 from .scheduling import now_local
+from .selftest import SelfTest
 from .store import Store
 from .tools import CallContext, clean_name
 from .waitlist import Waitlister
@@ -84,6 +85,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         generate = generate or gemini_generate(gclient, settings.gemini_model, settings.gemini_fallbacks)
         make_profile = make_profile or gemini_profile_maker(gclient, settings.gemini_model, settings.gemini_fallbacks)
     builder = Builder(make_profile)
+    selftest = SelfTest(biz, settings, generate)
 
     @asynccontextmanager
     async def lifespan(_app):
@@ -324,6 +326,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         task: asyncio.Task | None = None
         limit_task: asyncio.Task | None = None
         silence_task: asyncio.Task | None = None
+        warm_task: asyncio.Task | None = None
         failures = 0
 
         async def send(payload: dict) -> None:
@@ -462,6 +465,12 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
             ctx.store.end_call(ctx.call_sid, language=ctx.language, outcome=ctx.outcome)
             await send({"type": "end", "handoffData": json.dumps({"action": "transfer", "reason": "owner took over"})})
 
+        async def keep_warm() -> None:
+            """Connections to Gemini close after about 15 quiet seconds, and callers do pause to think."""
+            while True:
+                await generate.warm()
+                await timer(12)
+
         async def stop(t: asyncio.Task | None) -> None:
             """Cancel the reply in progress and wait until it has tidied up."""
             if t and not t.done():
@@ -510,6 +519,9 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                     limit_task = asyncio.create_task(end_after(
                         settings.browser_call_max_seconds if demo else settings.phone_call_max_seconds, demo))
                     greeting = greetings.pop(ctx.call_sid, "")
+                    agent.opening = greeting
+                    if hasattr(generate, "warm"):
+                        warm_task = asyncio.create_task(keep_warm())
                     if greeting:
                         ctx.store.append_turn(ctx.call_sid, "agent", greeting)
                     listen_for_silence(greeting)
@@ -541,7 +553,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         finally:
             if task and not task.done():
                 task.cancel()
-            for t in (limit_task, silence_task):
+            for t in (limit_task, silence_task, warm_task):
                 if t and not t.done():
                     t.cancel()
             if ctx:
@@ -809,6 +821,26 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
 
         page = PAGE.replace("{{BUSINESS}}", escape(bz.name)).replace("{{OWNER_PHONE}}", "" if box else escape(settings.owner_phone))
         return HTMLResponse(page.replace("{{SANDBOX}}", "true" if box else "false"))
+
+    # --- Practice calls against the real model --------------------------------------------
+
+    @app.get("/selftest", response_class=HTMLResponse)
+    async def selftest_page() -> HTMLResponse:
+        from .selftest import PAGE
+
+        return HTMLResponse(PAGE)
+
+    @app.get("/api/selftest")
+    async def selftest_results() -> JSONResponse:
+        return JSONResponse(selftest.summary())
+
+    @app.post("/api/selftest")
+    async def selftest_start(request: Request) -> JSONResponse:
+        check_token(request)
+        if selftest.running:
+            raise HTTPException(status_code=409, detail="a run is already going")
+        app.state.selftest_task = asyncio.create_task(selftest.run())
+        return JSONResponse({"started": True})
 
     @app.get("/health")
     async def health() -> dict:

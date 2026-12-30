@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from datetime import datetime
 from typing import Any, Awaitable, Callable
@@ -27,7 +28,12 @@ RESULT_TOOLS = LOOKUP_TOOLS | {"take_message", "decline_offer"}
 # final "shall I go ahead?", so the whole sentence isn't needed, but the service, day and time are.
 HEARD_ENOUGH = 0.7
 FILLER = {"english": "One moment.", "hindi": "एक सेकंड।"}
+# If Gemini is slower than this, say a short word so the caller knows they were heard.
+ACK = {"english": ("Okay.", "Alright."), "hindi": ("जी।", "अच्छा।")}
+ACK_AFTER = 1.1
 # If Gemini hasn't started answering by then, give up on that model and try the next one.
+# If the main model is this slow, ask the next one as well and use whichever answers first.
+HEDGE_AFTER = float(os.environ.get("GEMINI_HEDGE_AFTER", "1.6"))
 FIRST_REPLY_TIMEOUT = float(os.environ.get("GEMINI_FIRST_REPLY_TIMEOUT", "5"))
 
 # generate(contents, config) -> a stream of GenerateContentResponse chunks (or one response).
@@ -131,6 +137,9 @@ class Agent:
         self.generate = generate
         self.model = model
         self.history: list[types.Content] = []
+        self.awaiting: tuple[int, str, dict] | None = None   # the action we just read back: turn, tool, arguments
+        self.opening = ""            # the greeting, on calls where it asks the question
+        self.opening_heard = True
 
     def _config(self) -> types.GenerateContentConfig:
         return types.GenerateContentConfig(
@@ -157,14 +166,34 @@ class Agent:
         started = time.monotonic()
         filled = False
         told = True      # has the caller heard the result of the last tool that did something?
-        self.ctx.say = ""
-        brief = "?" not in caller_text and len(caller_text.split()) <= 8   # a plain yes or no
+        words = 99 if "?" in caller_text else len(caller_text.split())
+        quick = await self._quick_yes(caller_text, on_text)
+        if quick:
+            log.info("call %s turn %d answered in %.2fs without Gemini", self.ctx.call_sid[-6:], self.ctx.turn,
+                     time.monotonic() - started)
+            return quick
+        acked = False
         for round_no in range(MAX_TOOL_ROUNDS):
             parts: list[types.Part] = []
             t0 = time.monotonic()
             first_at: float | None = None
+            self.ctx.say = {}
             try:
-                async for chunk in _chunks(await self.generate(self.history, self._config())):
+                opening = asyncio.ensure_future(self.generate(self.history, self._config()))
+                try:
+                    if on_text and not spoken:
+                        done, _ = await asyncio.wait({opening}, timeout=ACK_AFTER)
+                        if not done:
+                            acked = True
+                            choices = ACK["hindi" if self.ctx.language == "hindi" else "english"]
+                            line = choices[self.ctx.turn % len(choices)]
+                            spoken.append(line + " ")
+                            await on_text(line + " ")
+                    stream = await opening
+                except asyncio.CancelledError:
+                    opening.cancel()
+                    raise
+                async for chunk in _chunks(stream):
                     if first_at is None:
                         first_at = time.monotonic() - t0
                     candidate = chunk.candidates[0] if chunk.candidates else None
@@ -189,40 +218,44 @@ class Agent:
                      [c.name for c in calls] or "-")
             if not calls:
                 break
-            # Nothing said yet and we're about to look something up: say a few words so the line isn't silent.
-            if not spoken and not filled and on_text and any(
-                    c.name in LOOKUP_TOOLS and not (brief and c.name == "accept_offer") for c in calls):
-                filled = True
-                line = FILLER["hindi" if self.ctx.language == "hindi" else "english"]
-                spoken.append(line + " ")
-                await on_text(line + " ")
             results = []
+            chatted = sum(len(p.text) for p in parts if p.text and not p.thought) > 40
             if any(p.text and not p.thought for p in parts):
                 told = True
             elif any(c.name in RESULT_TOOLS for c in calls):
                 told = False
             for call in calls:
-                result = await asyncio.to_thread(run_tool, self.ctx, call.name, dict(call.args or {}))
-                if call.name == "end_call" and not told and not (self.ctx.say and brief):
+                # Not awaited: an interruption must never land between doing something and remembering it.
+                result = run_tool(self.ctx, call.name, dict(call.args or {}))
+                if call.name == "end_call" and not told and not self._ready_line(words, chatted):
                     # Never hang up on someone who is still waiting to hear if it worked.
                     self.ctx.pending = [a for a in self.ctx.pending if a["type"] != "hangup"]
                     result = {"error": "The caller hasn't heard the result yet. Tell them now with a short goodbye, "
                                        "and call end_call in the same turn."}
+                if isinstance(result, dict) and result.get("needs_confirmation"):
+                    self.awaiting = (self.ctx.turn, call.name, dict(call.args or {}))
                 results.append(types.Part.from_function_response(name=call.name, response={"result": result}, id=call.id))
             self.history.append(types.Content(role="user", parts=results))
             if on_tools:
                 await on_tools()
             # Some results have one right thing to say. Saying it ourselves is instant and always accurate.
             # A longer reply or a question may need more than that, so Gemini answers those.
-            if self.ctx.say and brief:
-                spoken.append(self.ctx.say)
-                self.history.append(types.Content(role="model", parts=[types.Part.from_text(text=self.ctx.say)]))
+            line = self._ready_line(words, chatted)
+            if line:
+                spoken.append(line)
+                self.history.append(types.Content(role="model", parts=[types.Part.from_text(text=line)]))
                 if on_text:
-                    await on_text(self.ctx.say)
+                    await on_text(line)
                 break
             # Goodbye already said alongside end_call or transfer: no need for another model turn.
             if spoken and any(a["type"] in {"hangup", "transfer"} for a in self.ctx.pending):
                 break
+            # Gemini has to phrase the result, so say a few words first: the line shouldn't go silent.
+            if on_text and not filled and (not spoken or acked) and any(c.name in LOOKUP_TOOLS for c in calls):
+                filled = True
+                line = FILLER["hindi" if self.ctx.language == "hindi" else "english"]
+                spoken.append(line + " ")
+                await on_text(line + " ")
         log.info("call %s turn %d answered in %.2fs", self.ctx.call_sid[-6:], self.ctx.turn, time.monotonic() - started)
         text = "".join(spoken).strip()
         if not text:
@@ -230,6 +263,35 @@ class Agent:
             if on_text:
                 await on_text(text)
         return text
+
+    def _ready_line(self, words: int, chatted: bool) -> str:
+        """The sentence a tool prepared, if it is all this caller needs to hear."""
+        limit = 8 if self.ctx.offer else 25
+        if chatted or words > limit:
+            return ""
+        return self.ctx.say.get("hindi" if self.ctx.language == "hindi" else "english", "")
+
+    async def _quick_yes(self, caller_text: str, on_text: TextSink | None) -> str:
+        """A plain "yes" right after we asked "shall I go ahead?" has one meaning. Act on it at once."""
+        ctx = self.ctx
+        waiting, self.awaiting = self.awaiting, None
+        if not is_plain_yes(caller_text):
+            return ""
+        if ctx.offer and ctx.waitlister and ctx.turn == 1 and self.opening_heard and not ctx.settled:
+            tool, args = "accept_offer", {}
+        elif waiting and waiting[0] == ctx.turn - 1 and ctx.turn - 1 in ctx.proposed.values():
+            tool, args = waiting[1], waiting[2]
+        else:
+            return ""
+        ctx.say = {}
+        run_tool(ctx, tool, args)
+        line = self._ready_line(0, False)
+        if not line:
+            return ""   # it didn't work out (someone took the slot): let Gemini explain and offer something else
+        self.history.append(types.Content(role="model", parts=[types.Part.from_text(text=line)]))
+        if on_text:
+            await on_text(line)
+        return line
 
     def _fallback(self) -> str:
         if self.ctx.language == "hindi":
@@ -242,8 +304,10 @@ class Agent:
         If that was a read-back and they missed most of it, their next "yes" can't confirm it: drop the
         proposal, so the booking tool asks for a fresh read-back.
         """
-        for line in FILLER.values():
+        for line in [w for pair in ACK.values() for w in pair] + list(FILLER.values()):
             heard = heard.strip().removeprefix(line).strip()
+        if self.ctx.turn == 0 and self.opening:
+            self.opening_heard = len(heard) >= HEARD_ENOUGH * len(self.opening)
         for content in reversed(self.history):
             if content.role == "model":
                 text_parts = [p for p in content.parts if p.text]
@@ -256,6 +320,20 @@ class Agent:
                         p.text = ""
                     text_parts[0].text = (heard.strip() + " ...") if heard.strip() else "..."
                 return
+
+
+# Every word of a plain yes must be in here, so "yes but at six" or "yes, and a facial" still goes to Gemini.
+_YES = set("""yes yeah yep yup ya sure ok okay haan han haa ha ji theek thik हाँ हां हा जी ठीक ओके यस येस करो कीजिए दीजिए""".split())
+_YES_EXTRA = set("""please go ahead do it book that thats that's right correct perfect great confirm confirmed thanks thank you
+    hai kar karo do dijiye kijiye de den है कर कर दो दीजिये कीजिये दें बुक कन्फर्म सही बिल्कुल प्लीज़ प्लीज इसे the for me i'd like would love to take i'll i will""".split())
+
+
+def is_plain_yes(text: str) -> bool:
+    if "?" in text:
+        return False
+    words = re.sub(r"[^\w\s'\u0900-\u097F]", " ", text.lower().replace("\u2019", "'").replace("।", " ")).split()
+    return 0 < len(words) <= 8 and all(w in _YES or w in _YES_EXTRA for w in words) and (
+        any(w in _YES for w in words) or " ".join(words) in {"go ahead", "please go ahead", "book it", "please book it", "confirm", "correct", "do it"})
 
 
 def _busy(e: Exception) -> bool:
@@ -309,9 +387,45 @@ def gemini_generate(client, model: str, fallbacks: list[str] | None = None) -> G
         return await first_chunk_within(_open(m, contents, config), FIRST_REPLY_TIMEOUT)
 
     async def _generate(contents, config):
-        return await call_with_fallback(models, lambda m: _one(m, contents, config))
+        return await fastest(models, lambda m: _one(m, contents, config), HEDGE_AFTER)
 
+    async def warm() -> None:
+        """Open the connection while the greeting plays, so the first answer doesn't wait for it."""
+        try:
+            await client.aio.models.get(model=model)
+        except Exception as e:  # noqa: BLE001 - only a head start, never needed
+            log.debug("warm-up failed: %s", e)
+
+    _generate.warm = warm
     return _generate
+
+
+async def fastest(models: list[str], fn, hedge_after: float):
+    """call_with_fallback, but when the first model is slow the second one races it."""
+    main = asyncio.ensure_future(call_with_fallback(models[:1], fn))
+    spare: asyncio.Future | None = None
+    try:
+        done, _ = await asyncio.wait({main}, timeout=hedge_after)
+        if main in done and (not main.exception() or not models[1:] or not _busy(main.exception())):
+            return main.result()
+        if not models[1:]:
+            return await main
+        log.info("Gemini %s is slow, also asking %s", models[0], models[1])
+        spare = asyncio.ensure_future(call_with_fallback(models[1:], fn))
+        waiting, last = {main, spare}, None
+        while waiting:
+            done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                if not t.exception():
+                    return t.result()
+                last = t.exception()
+        raise last  # type: ignore[misc]
+    finally:
+        for t in (main, spare):
+            if t and not t.done():
+                t.cancel()
+            elif t and not t.cancelled():
+                t.exception()  # seen, so asyncio doesn't complain about the one that lost
 
 
 async def first_chunk_within(opening, timeout: float):

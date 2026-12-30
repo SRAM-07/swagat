@@ -44,7 +44,8 @@ class CallContext:
     # Actions for the WebSocket loop to carry out after the reply is spoken.
     pending: list[dict] = field(default_factory=list)
     outcome: str | None = None
-    say: str = ""                       # a finished sentence for the caller, so Gemini needn't phrase it
+    # A finished sentence for the caller in each language, so Gemini needn't phrase it.
+    say: dict = field(default_factory=dict)
     settled: bool = False               # we called them, and got the answer we called for
 
 
@@ -99,7 +100,7 @@ def _public(b: dict, today: date) -> dict:
     }
 
 
-def _confirmed(ctx: CallContext, key: tuple, read_back: str) -> dict | None:
+def _confirmed(ctx: CallContext, key: tuple, read_back: str, english: str = "", hindi: str = "") -> dict | None:
     """Return None if the caller already agreed to exactly this action; otherwise ask for a yes.
 
     The first call for an action only records it and tells the model to read it back. The action
@@ -112,6 +113,7 @@ def _confirmed(ctx: CallContext, key: tuple, read_back: str) -> dict | None:
         ctx.proposed.pop(key, None)
         return None
     ctx.proposed = {key: ctx.turn}  # only the latest proposal counts
+    ctx.say = {"english": english, "hindi": hindi}
     return {"done": False, "needs_confirmation": True,
             "instruction": f"Not done yet. Read this back and ask the caller to confirm: {read_back}. "
                            "Call again with the same details only after they say yes; if they change anything, use the new details."}
@@ -197,7 +199,9 @@ def book_appointment(ctx: CallContext, customer_name: str, service: str, date: s
         return {"booked": False, "reason": f"this number already has {MAX_UPCOMING_PER_CALLER} upcoming bookings; "
                                            "offer to change one of them or take a message"}
     ask = _confirmed(ctx, ("book", name.lower(), svc.name, start.isoformat()),
-                     f"{svc.name} {_say_day(start.date(), now.date())} at {_say_time(start)} for {name}")
+                     f"{svc.name} {_say_day(start.date(), now.date())} at {_say_time(start)} for {name}",
+                     f"So that's a {spoken_service(svc.name)} {_say_day(start.date(), now.date())} at {_say_time(start)} for {name}. Shall I go ahead?",
+                     f"{name} जी के लिए {hindi_when(start, now.date())} {spoken_service(svc.name)}। बुक कर दूँ?")
     if ask:
         return ask
     booking = ctx.store.create_booking(
@@ -215,6 +219,12 @@ def book_appointment(ctx: CallContext, customer_name: str, service: str, date: s
                                  f"Ref {booking['ref']}. {biz.address}. Reply not monitored; call us to change.")
     ctx.notifier.sms_owner(f"New booking {booking['ref']}: {booking['customer_name']} ({ctx.caller}), {svc.name}, {when}")
     ctx.notifier.booking_changed("booked", booking)
+    texted = _texts(ctx, ctx.caller)
+    ctx.say = {
+        "english": f"Done! You're booked for {pub['when']}. Your reference is {spoken_ref(booking['ref'])}."
+                   + (" I'm sending you a text too." if texted else "") + " Anything else?",
+        "hindi": f"हो गया! {hindi_when(start, now.date())} की booking पक्की है। Reference number {spoken_ref(booking['ref'])} है।"
+                 + (" SMS भी भेज रही हूँ।" if texted else "") + " और कुछ?"}
     return {"booked": True, **pub, "price_rupees": svc.price, "sms_sent_to_caller": _texts(ctx, ctx.caller)}
 
 
@@ -232,7 +242,9 @@ def cancel_appointment(ctx: CallContext, reference: str) -> dict:
                 "bookings_for_this_number": [_public(x, now.date()) for x in ctx.store.upcoming_for_phone(ctx.caller, now)]}
     start = datetime.fromisoformat(b["start"])
     ask = _confirmed(ctx, ("cancel", b["ref"]),
-                     f"cancel the {b['service']} {_say_day(start.date(), now.date())} at {_say_time(start)}")
+                     f"cancel the {b['service']} {_say_day(start.date(), now.date())} at {_say_time(start)}",
+                     f"That's your {spoken_service(b['service'])} {_say_day(start.date(), now.date())} at {_say_time(start)}. Shall I cancel it?",
+                     f"{hindi_when(start, now.date())} का {spoken_service(b['service'])}। इसे cancel कर दूँ?")
     if ask:
         return ask
     ctx.store.cancel_booking(b["ref"])
@@ -244,6 +256,12 @@ def cancel_appointment(ctx: CallContext, reference: str) -> dict:
     ctx.notifier.sms(ctx.caller, f"{ctx.biz.name}: your {b['service']} booking (ref {b['ref']}) is cancelled.")
     ctx.notifier.sms_owner(f"Cancelled {b['ref']}: {b['customer_name']}, {b['service']}, {b['start']}")
     ctx.notifier.booking_changed("cancelled", b)
+    ctx.say = {"english": "Okay, that's cancelled. Would you like another time instead?",
+               "hindi": "ठीक है, cancel हो गया। क्या कोई और समय चाहिए?"}
+    if ctx.reminder:  # they chose to cancel rather than move it, so don't ask again
+        ctx.say = {"english": "Okay, that's cancelled. Thank you for telling us!",
+                   "hindi": "ठीक है, cancel हो गया। बताने के लिए धन्यवाद!"}
+        ctx.settled = True
     return {"cancelled": True, **_public(b, now.date())}
 
 
@@ -257,7 +275,9 @@ def reschedule_appointment(ctx: CallContext, reference: str, new_date: str, new_
     except ValueError as e:
         return {"error": str(e)}
     ask = _confirmed(ctx, ("move", old["ref"], new_start.isoformat()),
-                     f"move the {old['service']} to {_say_day(new_start.date(), now.date())} at {_say_time(new_start)}")
+                     f"move the {old['service']} to {_say_day(new_start.date(), now.date())} at {_say_time(new_start)}",
+                     f"I'll move your {spoken_service(old['service'])} to {_say_day(new_start.date(), now.date())} at {_say_time(new_start)}. Shall I go ahead?",
+                     f"आपका {spoken_service(old['service'])} {hindi_when(new_start, now.date())} पर कर दूँ?")
     if ask:
         return ask
     # Free the old slot first so moving within an overlapping window works, and restore it on failure.
@@ -273,6 +293,7 @@ def reschedule_appointment(ctx: CallContext, reference: str, new_date: str, new_
             if not result.get("booked"):
                 with ctx.store._tx() as conn:  # put the original booking back
                     conn.execute("UPDATE bookings SET status='booked', cancelled_at=NULL WHERE ref=?", (old["ref"],))
+    ctx.say = {}
     if not result.get("booked"):
         return {"rescheduled": False, "reason": result.get("reason") or result.get("error")}
     ctx.outcome = "rescheduled"
@@ -282,6 +303,8 @@ def reschedule_appointment(ctx: CallContext, reference: str, new_date: str, new_
     ctx.notifier.booking_changed("cancelled (moved)", old)
     if ctx.waitlister:
         ctx.waitlister.slot_freed(datetime.fromisoformat(old["start"]), old["minutes"])
+    ctx.say = {"english": f"Done, it's moved to {result['when']}. Your new reference is {spoken_ref(result['reference'])}. Anything else?",
+               "hindi": f"हो गया! अब आपका समय {hindi_when(new_start, now.date())} है। नया reference number {spoken_ref(result['reference'])} है। और कुछ?"}
     return {"rescheduled": True, "old": _public(old, now.date()), "new": {k: v for k, v in result.items() if k != "booked"}}
 
 
@@ -346,11 +369,10 @@ def accept_offer(ctx: CallContext) -> dict:
     ctx.notifier.sms_owner(f"Waitlist filled a cancelled slot: {booking['customer_name']} ({entry['phone']}), "
                            f"{entry['service']}, {when}. Ref {booking['ref']}")
     ctx.notifier.booking_changed("booked (waitlist)", booking)
-    ref = ", ".join(str(booking["ref"]))
-    if ctx.language == "hindi":
-        ctx.say = f"हो गया! आपका {entry['service']} {hindi_when(start, now.date())} के लिए बुक है। आपका reference number {ref} है। मिलते हैं!"
-    else:
-        ctx.say = f"Done! Your {entry['service']} is booked for {_public(booking, now.date())["when"]}. Your reference is {ref}. See you then!"
+    ref = spoken_ref(booking["ref"])
+    ctx.say = {
+        "hindi": f"हो गया! आपका {entry['service']} {hindi_when(start, now.date())} के लिए बुक है। आपका reference number {ref} है। मिलते हैं!",
+        "english": f"Done! Your {entry['service']} is booked for {_public(booking, now.date())["when"]}. Your reference is {ref}. See you then!"}
     ctx.settled = True
     return {"booked": True, **_public(booking, now.date()), "sms_sent_to_caller": _texts(ctx, entry["phone"])}
 
@@ -397,6 +419,18 @@ def switch_language(ctx: CallContext, language: str) -> dict:
         ctx.language = lang
         ctx.pending.append({"type": "language", "language": lang})
     return {"language": lang}
+
+
+def spoken_ref(ref: str) -> str:
+    """Digit by digit, with small pauses."""
+    return ", ".join(str(ref))
+
+
+def spoken_service(name: str) -> str:
+    """"Haircut (men)" is how a price list says it; "men's haircut" is how a person does."""
+    m = re.fullmatch(r"(.+?)\s*\((men|women|kids)\)", name.strip(), re.I)
+    text = f"{m[2]}{'' if m[2].lower() == 'kids' else chr(39) + 's'} {m[1].lower()}" if m else name.strip()
+    return text if text.isupper() else text[:1].lower() + text[1:]
 
 
 def hindi_when(start: datetime, today: date) -> str:
