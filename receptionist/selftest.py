@@ -26,6 +26,8 @@ CALLER, OTHER = "+919800000001", "+919800000002"
 MAX_TURNS = 12
 
 ASKS_NAME = re.compile(r"\bname\b|नाम", re.I)
+# A request for the name often isn't a question: "please tell me your name", "अपना नाम बता दीजिए".
+REQUEST = re.compile(r"\?|please|tell me|may i|could|बता|जान", re.I)
 ASKS_YES = re.compile(r"shall i|should i|go ahead|want me to|कर दूँ|कर दूं|करूँ|करूं", re.I)
 
 
@@ -111,13 +113,16 @@ class Silent:
 
 def next_line(call: Call, heard: str, lines: list[str], answers: list[str]) -> str:
     hindi = call.language == "hindi"
+    name = {"hindi": f"मेरा नाम {call.name} है।", "hinglish": f"Mera naam {call.name} hai."}.get(call.language, f"My name is {call.name}.")
+    wants_name = bool(ASKS_NAME.search(heard) and REQUEST.search(heard))
     if ASKS_YES.search(heard):
         if answers:
             return answers.pop(0)
         if not re.search(r"waitlist|वेटलिस्ट", heard, re.I) or not lines:
-            return {"hindi": "हाँ, कर दीजिए।", "hinglish": "Haan, kar do."}.get(call.language, "Yes, go ahead.")
-    if ASKS_NAME.search(heard) and "?" in heard:
-        return f"मेरा नाम {call.name} है।" if hindi else f"My name is {call.name}."
+            yes = {"hindi": "हाँ, कर दीजिए।", "hinglish": "Haan, kar do."}.get(call.language, "Yes, go ahead.")
+            return f"{yes} {name}" if wants_name else yes   # asked both at once: a real caller answers both
+    if wants_name:
+        return name
     if lines:
         return lines.pop(0)
     return "बस इतना ही, धन्यवाद।" if hindi else "Bas, thank you." if call.language == "hinglish" else "That's all, thank you. Bye."

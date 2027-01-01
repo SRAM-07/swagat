@@ -57,6 +57,9 @@ def clean_name(value: str) -> str:
     return re.sub(r"\s+", " ", kept).strip(" .'-")[:40].strip().title()
 
 
+PLACEHOLDERS = {"guest", "customer", "caller", "unknown", "sir", "madam", "name", "user", "anonymous"}
+
+
 def _parse_date(value: str, today: date) -> date:
     v = value.strip().lower()
     if v in {"today", "aaj"}:
@@ -166,6 +169,7 @@ def check_availability(ctx: CallContext, service: str, date: str, preferred_time
     if nearby:
         result["free_times"] = [t.strftime("%H:%M") for t in nearby]
         result["say"] = ", ".join(_say_time(t) for t in nearby)
+        result["note"] = "These are examples, not every free time. For any other time, call check_availability with preferred_time."
         return result
     # Nothing that day: offer the next days that have room.
     alternatives = []
@@ -193,6 +197,8 @@ def book_appointment(ctx: CallContext, customer_name: str, service: str, date: s
     if reason:
         return {"booked": False, "reason": reason}
     name = clean_name(customer_name)
+    if name.lower() in PLACEHOLDERS:
+        name = ctx.store.last_name_for_phone(ctx.caller) or ""
     if not name:
         return {"booked": False, "reason": "ask the caller for their name first"}
     if len(ctx.store.upcoming_for_phone(ctx.caller, now)) >= MAX_UPCOMING_PER_CALLER:
@@ -326,7 +332,7 @@ def join_waitlist(ctx: CallContext, customer_name: str, service: str, date: str,
     if not can_ring(ctx.caller):
         return {"joined": False, "reason": "the caller's number is hidden, so we can't call them back; offer another time or day"}
     name = clean_name(customer_name)
-    if not name or name.lower() in {"guest", "customer", "caller", "unknown", "sir", "madam"}:
+    if not name or name.lower() in PLACEHOLDERS:
         known = ctx.store.last_name_for_phone(ctx.caller)
         if not known:
             return {"joined": False, "reason": "ask the caller for their name first"}
