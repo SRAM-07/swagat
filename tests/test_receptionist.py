@@ -151,7 +151,7 @@ def test_full_call_books_in_hindi_and_hangs_up(settings, monkeypatch):
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "हाँ", "last": True}))
         assert "SMS" in said(ws)
         ws.send_text(json.dumps({"type": "prompt", "voicePrompt": "बस, धन्यवाद", "last": True}))
-        assert said(ws) == "धन्यवाद!"
+        assert said(ws) == "धन्यवाद, नमस्ते!"
         end = json.loads(ws.receive_text())
         assert end["type"] == "end" and json.loads(end["handoffData"])["action"] == "hangup"
 
@@ -982,6 +982,91 @@ def test_never_hangs_up_before_the_caller_hears_the_result(settings):
 def test_only_a_plain_yes_skips_gemini(words, yes):
     from receptionist.agent import is_plain_yes
     assert is_plain_yes(words) is yes
+
+
+@pytest.mark.parametrize("words, bye", [
+    ("That's all, thank you. Bye.", True), ("That\u2019s all, bye", True), ("No, nothing else. Thanks!", True), ("Bas, thank you.", True),
+    ("बस इतना ही, धन्यवाद।", True), ("ok bye", True), ("Thank you", False), ("bye, and one more thing", False),
+    ("is that all?", False), ("that is good", False), ("No", False), ("", False), ("book a bus", False),
+])
+def test_only_a_plain_goodbye_skips_gemini(words, bye):
+    from receptionist.agent import is_plain_bye
+    assert is_plain_bye(words) is bye
+
+
+def test_a_goodbye_always_hangs_up(settings):
+    import asyncio
+    hangup = [{"type": "hangup"}]
+    agent, ctx = _agent(settings, [])                                  # no model call at all
+    assert "Goodbye" in asyncio.run(agent.respond("That's all, thank you. Bye.")) and ctx.pending == hangup
+    agent, ctx = _agent(settings, [model_turn(text("You're welcome. Goodbye!"))])   # Gemini forgot end_call
+    asyncio.run(agent.respond("Thanks a lot for the help")); assert ctx.pending == hangup
+    agent, ctx = _agent(settings, [model_turn(text("Goodbye!"), call("end_call"))])
+    asyncio.run(agent.respond("Thanks a lot for the help")); assert ctx.pending == hangup   # once, not twice
+    agent, ctx = _agent(settings, [model_turn(text("नमस्ते! बताइए।")), model_turn(text("नमस्ते!"))])
+    asyncio.run(agent.respond("नमस्ते")); asyncio.run(agent.respond("हैलो")); assert ctx.pending == []   # that was a hello
+
+
+def test_ending_or_transferring_without_a_word_is_never_silent(settings, monkeypatch):
+    import asyncio
+    from dataclasses import replace
+    monkeypatch.setattr("receptionist.agent.ACK_AFTER", 0)          # "Okay." alone is not an answer
+    agent, ctx = _agent(settings, [model_turn(call("end_call"))])
+    assert "Goodbye" in asyncio.run(agent.respond("thanks, you were helpful", on_text=_sink)) and ctx.pending == [{"type": "hangup"}]
+    agent, ctx = _agent(replace(settings, owner_phone="+919800000009"), [model_turn(call("transfer_to_human", reason="urgent"))])
+    assert "connecting you to Meera" in asyncio.run(agent.respond("get me the owner", on_text=_sink))
+    agent, ctx = _agent(settings, [model_turn()])
+    assert "say that again" in asyncio.run(agent.respond("mumble", on_text=_sink)) and ctx.pending == []
+
+
+def test_a_message_is_confirmed_and_not_turned_into_a_transfer(settings):
+    import asyncio
+    from dataclasses import replace
+    agent, ctx = _agent(replace(settings, owner_phone="+919800000009"), [
+        model_turn(call("take_message", caller_name="Priya", message="glasses"), call("transfer_to_human", reason="message")), model_turn()])
+    assert "संदेश" in asyncio.run(agent.respond("मालिक को बता दीजिए कि मेरा चश्मा वहाँ रह गया है।", on_text=_sink))
+    assert not [a for a in ctx.pending if a["type"] == "transfer"] and len(ctx.store.recent_messages()) == 1
+
+
+def test_prompt_spells_out_the_next_days_hours(ctx):
+    from receptionist.agent import system_prompt
+    from receptionist.scheduling import now_local, opening_window
+    day = now_local(ctx.biz).date() + timedelta(days=1)
+    assert f"tomorrow is {day:%A, %d %B}, open {opening_window(ctx.biz, day)[0]:%I:%M %p} to {opening_window(ctx.biz, day)[1]:%I:%M %p}" in system_prompt(ctx)
+
+
+async def _sink(_piece):
+    pass
+
+
+@pytest.mark.parametrize("words, hindi", [
+    ("Kal subah gyarah baje men's haircut karwana hai.", True), ("मुझे facial चाहिए", True), ("Parking hai kya wahan?", True),
+    ("I want a men's haircut tomorrow at 11", False), ("Can I do it today? Hi, me and Priya", False), ("yes", False),
+])
+def test_hindi_is_recognised_in_either_script(words, hindi):
+    from receptionist.agent import sounds_hindi
+    assert sounds_hindi(words) is hindi
+
+
+def test_no_booking_under_a_placeholder_name(ctx):
+    from receptionist.tools import book_appointment
+    got = book_appointment(ctx, "Guest", "Facial", an_open_day(ctx.biz).isoformat(), "14:00")
+    assert got["booked"] is False and "name" in got["reason"]
+
+
+def test_practice_caller_gives_their_name_when_told_to(settings):
+    from receptionist.selftest import CALLS, next_line
+    hindi = next(c for c in CALLS if c.language == "hindi")
+    assert next_line(hindi, "अपना नाम बता दीजिए ताकि मैं बुकिंग पूरी कर सकूँ।", [], []) == "मेरा नाम Priya है।"
+    assert next_line(hindi, "क्या मैं यह बुक करूँ? और कृपया अपना नाम बता दीजिए।", [], []) == "हाँ, कर दीजिए। मेरा नाम Priya है।"
+
+
+def test_bye_during_a_read_back_goes_to_gemini(settings):
+    import asyncio
+    args = dict(customer_name="Ravi", service="Haircut (men)", date=an_open_day(load_business()).isoformat(), time="17:00")
+    agent, ctx = _agent(settings, [model_turn(call("book_appointment", **args)), model_turn(text("Shall I still book it?"))])
+    asyncio.run(agent.respond("5 pm, Ravi"))
+    assert asyncio.run(agent.respond("ok bye")) == "Shall I still book it?" and ctx.pending == []
 
 
 def _agent(settings, script, **ctx):
