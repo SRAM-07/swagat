@@ -97,7 +97,12 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                 except Exception:  # noqa: BLE001
                     log.exception("could not tidy up offers")
 
+        async def check_models() -> None:
+            app.state.models = await generate.check()
+
         tasks = []
+        if background and hasattr(generate, "check"):
+            tasks.append(asyncio.create_task(check_models()))
         if background:
             tasks.append(asyncio.create_task(tidy()))
             if settings.reminders:
@@ -109,6 +114,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
     app = FastAPI(title="Swagat AI receptionist", lifespan=lifespan)
     app.state.settings, app.state.biz, app.state.store = settings, biz, store
     app.state.waitlister = waitlister
+    app.state.models = {}
     app.state.reminders = reminders
     app.state.builder = builder
 
@@ -844,6 +850,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
 
     @app.get("/health")
     async def health() -> dict:
-        return {"ok": True}
+        models = app.state.models
+        return {"ok": True, **({"models_ready": f"{sum(models.values())} of {len(models)}"} if models else {})}
 
     return app

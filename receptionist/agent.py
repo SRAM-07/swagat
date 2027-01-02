@@ -460,19 +460,19 @@ async def call_with_fallback(models: list[str], fn):
 
 def gemini_generate(client, model: str, fallbacks: list[str] | None = None) -> Generate:
     """Streaming Gemini call: resolves to an async iterator of response chunks."""
-    state = {"thinking_ok": True}
+    no_thinking: set[str] = set()     # models that turned out not to accept a thinking level
     models = [model] + [m for m in (fallbacks or []) if m and m != model]
 
     async def _open(m, contents, config):
-        if not state["thinking_ok"]:
+        if m in no_thinking:
             config = config.model_copy(update={"thinking_config": None})
         try:
             return await client.aio.models.generate_content_stream(model=m, contents=contents, config=config)
         except Exception as e:  # noqa: BLE001
             # Some models don't accept a thinking level; drop it once and carry on.
-            if state["thinking_ok"] and "thinking" in str(e).lower() and not _busy(e):
+            if m not in no_thinking and "thinking" in str(e).lower() and not _busy(e):
                 log.warning("model rejected the thinking setting, retrying without it: %s", e)
-                state["thinking_ok"] = False
+                no_thinking.add(m)
                 return await client.aio.models.generate_content_stream(
                     model=m, contents=contents, config=config.model_copy(update={"thinking_config": None}))
             raise
@@ -490,7 +490,25 @@ def gemini_generate(client, model: str, fallbacks: list[str] | None = None) -> G
         except Exception as e:  # noqa: BLE001 - only a head start, never needed
             log.debug("warm-up failed: %s", e)
 
+    async def check() -> dict[str, bool]:
+        """Ask every model for one word. A backup that doesn't exist must be found out now, not mid-call."""
+        ready = {}
+        config = types.GenerateContentConfig(max_output_tokens=20, thinking_config=types.ThinkingConfig(
+            thinking_level=types.ThinkingLevel.MINIMAL))
+        for m in models:
+            started = time.monotonic()
+            try:
+                await first_chunk_within(_open(m, [types.Content(role="user", parts=[types.Part.from_text(text="Say ok")])], config), 15)
+                ready[m] = True
+                log.info("model %s is ready (%.2fs)", m, time.monotonic() - started)
+            except Exception as e:  # noqa: BLE001
+                # Busy right now is fine: it exists. Anything else means it can't ever step in.
+                ready[m] = _busy(e)
+                log.log(logging.WARNING if ready[m] else logging.ERROR, "model %s: %s %s", m, type(e).__name__, str(e)[:200])
+        return ready
+
     _generate.warm = warm
+    _generate.check = check
     return _generate
 
 
