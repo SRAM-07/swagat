@@ -1275,3 +1275,34 @@ def test_practice_caller_accepts_an_offer_only_when_they_came_to_book():
     assert next_line(books, "दोपहर दो बजे फेशियल का स्लॉट खाली है। क्या आप इसे बुक करना चाहती हैं?", [], []) == "Haan ji."
     assert "धन्यवाद" in next_line(asks, "नौ सौ रुपये का है। क्या आप फेशियल बुक करना चाहती हैं?", [], [])
     assert "धन्यवाद" in next_line(asks, "स्लॉट खाली होते ही मैं आपको कॉल करूँगी।", [], [])
+
+
+def test_practice_caller_says_yes_to_what_they_rang_for_and_no_more():
+    from receptionist.selftest import CALLS, next_line
+    def pick(title):
+        return next(c for c in CALLS if c.title == title and c.language == "hinglish")
+    assert next_line(pick("Moves a booking"), "क्या मैं आपकी बुकिंग को इस समय पर बदल दूँ?", [], []) == "Haan ji."
+    assert next_line(pick("Cancels a booking"), "क्या आप कल वाले अपॉइंटमेंट को रद्द करना चाहती हैं?", [], []) == "Haan ji."
+    for done in ("ठीक है, cancel हो गया। क्या कोई और समय चाहिए?", "Okay, that's cancelled. Would you like another time instead?",
+                 "क्या मैं आपकी कुछ और मदद कर सकती हूँ?"):
+        assert next_line(pick("Cancels a booking"), done, [], []) == "Bas, thank you."
+    assert next_line(pick("Asks about parking"), "क्या आप अपॉइंटमेंट बुक करना चाहती हैं?", [], []) == "Bas, thank you."
+
+
+@pytest.mark.parametrize("words", ["धन्यवाद.", "Thank you!", "ok, great, thanks"])
+def test_thanks_after_taking_the_slot_never_loses_it(settings, words):
+    """Seen live: "धन्यवाद" after the booking made Gemini accept again, and the caller heard someone else took it."""
+    import asyncio
+    from types import SimpleNamespace as NS
+    from receptionist.tools import accept_offer, decline_offer
+    start = datetime.combine(an_open_day(load_business()), datetime.min.time()).replace(hour=17)
+    store = Store(settings.db_path)
+    entry = store.add_waitlist(customer_name="Ram", phone=CALLER, service="Facial", minutes=60, day=start.date().isoformat(),
+                               earliest=None, latest=None, language="hindi")
+    finished = []
+    line = NS(on_event=lambda *_: None, offer_finished=lambda *a: finished.append(a))
+    agent, ctx = _agent(settings, [], offer={"id": 1, "entry": entry, "start": start}, waitlister=line, language="hindi")
+    assert "हो गया" in asyncio.run(agent.respond("हां कर दीजिए.")) and ctx.settled
+    assert asyncio.run(agent.respond(words)) == "धन्यवाद, नमस्ते!" and ctx.pending == [{"type": "hangup"}]
+    assert accept_offer(ctx)["booked"] and "error" in decline_offer(ctx)       # even if Gemini tries again
+    assert not finished and len(ctx.store.upcoming_for_phone(CALLER, datetime(2000, 1, 1))) == 1
