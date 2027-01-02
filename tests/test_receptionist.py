@@ -1170,7 +1170,8 @@ def test_practice_calls_are_judged_by_the_calendar(settings):
     assert len({(c.language, c.title) for c in CALLS}) == len(CALLS) >= 30
 
 
-def test_only_the_owner_can_start_practice_calls(secured):
+def test_only_the_owner_can_start_practice_calls(secured, monkeypatch, tmp_path):
+    monkeypatch.setattr("receptionist.selftest.SAVED", tmp_path / "none.json")     # as if no run had been published
     async def generate(contents, config):
         return model_turn(text("Hello."))
 
@@ -1306,3 +1307,18 @@ def test_thanks_after_taking_the_slot_never_loses_it(settings, words):
     assert asyncio.run(agent.respond(words)) == "धन्यवाद, नमस्ते!" and ctx.pending == [{"type": "hangup"}]
     assert accept_offer(ctx)["booked"] and "error" in decline_offer(ctx)       # even if Gemini tries again
     assert not finished and len(ctx.store.upcoming_for_phone(CALLER, datetime(2000, 1, 1))) == 1
+
+
+@pytest.mark.parametrize("words, farewell", [("Daniabad.", True), ("धन्यवाद.", True), ("thank you", True), ("wait, cancel", False),
+                                             ("नहीं रुकिए", False), ("what time?", False), ("can you make it six", False)])
+def test_a_word_after_our_goodbye_does_not_restart_the_call(words, farewell):
+    from receptionist.agent import only_a_farewell
+    assert only_a_farewell(words) is farewell
+
+
+def test_the_published_practice_run_is_complete():
+    from receptionist.selftest import CALLS, SAVED
+    run = json.loads(SAVED.read_text(encoding="utf-8"))
+    assert run["done"] == run["planned"] == len(CALLS) == len(run["results"])
+    assert run["passed"] == sum(r["passed"] for r in run["results"])
+    assert [(r["title"], r["language"]) for r in run["results"]] == [(c.title, c.language) for c in CALLS]
