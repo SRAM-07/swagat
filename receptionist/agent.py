@@ -56,7 +56,7 @@ def system_prompt(ctx: CallContext) -> str:
         f"{'today' if i == 0 else 'tomorrow' if i == 1 else 'day after tomorrow'} is {d:%A, %d %B}, "
         + (f"open {w[0]:%I:%M %p} to {w[1]:%I:%M %p}" if w else "closed")
         for i in range(3) for d in [now.date() + timedelta(days=i)] for w in [opening_window(biz, d)])
-    services = "; ".join(f"{s.name}, {s.minutes} minutes, {s.price} rupees" for s in biz.services)
+    services = "; ".join(f"{s.name} costs {s.price} rupees (and takes {s.minutes} minutes)" for s in biz.services)
     faqs = "\n".join(f"- {f['q']} {f['a']}" for f in biz.faqs)
 
     known = ctx.store.last_name_for_phone(ctx.caller) if ctx.caller else None
@@ -119,14 +119,15 @@ What you hear: the caller's words arrive as text from speech recognition. It und
 
 How to speak:
 - One or two short sentences per turn, like a friendly, efficient Indian receptionist. Ask one question at a time.
-- No lists, markdown, emojis or symbols. Say times like "five thirty PM" and prices like "six hundred rupees".
+- No lists, markdown, emojis or symbols. Say times like "nine AM" or "five thirty PM", never "nine zero zero", and say each price exactly as listed above, in words, with "rupees".
 - Read booking references digit by digit, for example "four two one eight".
 - If the caller speaks Hindi or Hinglish (even one sentence, in any script), or asks for Hindi, call switch_language with hindi straight away and then reply in Hindi written in Devanagari script. Everyday English words that Indians use, like appointment, haircut or booking, can stay, but write them in Devanagari too. If they switch back to English, call switch_language with english.
+- You speak with a woman's voice, so in Hindi always use the feminine for yourself: "सकती हूँ", "रही हूँ", "देती हूँ", "करूँगी". Never "सकता हूँ" or "रहा हूँ".
 
 How to work:
 - Always call check_availability before offering times; offer two or three of the returned times, never times you made up. The returned times are only examples: if the caller names any other time, call check_availability again with that preferred_time. Never say a time is taken unless the tool just said so for that exact time.
 - Booking, cancelling and moving work in two steps. Call the tool once: it answers needs_confirmation with a sentence to read back. Read it back, ask "shall I go ahead?", and call the tool again with the same details only after the caller says yes.
-- Before booking you need the service, day, time and the caller's name. If the name is missing, ask only for the name. As soon as you have all four, call book_appointment straight away: its read-back is the one and only "shall I go ahead?", so never ask that yourself first.
+- Before booking you need the service, day, time and the caller's name. If the name is missing, ask only for the name. As soon as you have all four, call book_appointment straight away: its read-back is the one and only "shall I go ahead?", so never ask that yourself first. The same goes for cancelling and moving: once you know which booking, call the tool straight away and let it ask.
 - Names: if a name sounds unclear or unusual, ask the caller to repeat or spell it. Never guess or invent a name.
 - If nothing suitable is free, offer the waitlist: "I can put you on the waitlist and call you automatically the moment a slot opens." If they agree and you do not know their name yet, ask for it first, then call join_waitlist with their name, the service, the day and any time range they mentioned. Never use a placeholder like Guest.
 - The caller's phone number is already known, so never ask for it. After booking, mention an SMS confirmation only if the booking result says sms_sent_to_caller is true; otherwise just give the reference.
@@ -381,7 +382,7 @@ class Agent:
 # Every word of a plain yes must be in here, so "yes but at six" or "yes, and a facial" still goes to Gemini.
 _YES = set("""yes yeah yep yup ya sure ok okay haan han haa ha ji theek thik हाँ हां हा जी ठीक ओके यस येस करो कीजिए दीजिए""".split())
 _YES_EXTRA = set("""please go ahead do it book that thats that's right correct perfect great confirm confirmed thanks thank you
-    hai kar karo do dijiye kijiye de den है कर कर दो दीजिये कीजिये दें बुक कन्फर्म सही बिल्कुल प्लीज़ प्लीज इसे the for me i'd like would love to take i'll i will""".split())
+    hai kar karo do dijiye kijiye de den है कर कर दो दीजिये कीजिये दें बुक कन्फर्म सही बिल्कुल प्लीज़ प्लीज इसे इसको उसे उसको वह वो यह ये yeh woh wo isko usko the for me i'd like would love to take i'll i will""".split())
 
 
 def is_plain_yes(text: str) -> bool:
@@ -394,7 +395,7 @@ def is_plain_yes(text: str) -> bool:
 
 # The same idea for goodbyes: "bye, and one more thing" has other words in it, so it still goes to Gemini.
 _BYE = re.compile(r"\b(bye|goodbye|good bye|that's all|thats all|that is all|that's it|nothing else|bas|alvida)\b|(?<!\S)(बाय|बस|अलविदा)(?!\S)")
-_BYE_WORDS = set("""bye goodbye good that's thats that is all it for now today nothing else no nope ok okay alright great thanks thank you
+_BYE_WORDS = set("""bye by goodbye good that's thats that is all it for now today nothing else no nope ok okay alright great thanks thank you
     so much very have a nice day bas alvida itna hi nahi nahin aur kuch dhanyavaad dhanyavad shukriya ji theek thik hai
     बाय बस अलविदा इतना ही नहीं और कुछ धन्यवाद शुक्रिया थैंक्यू थैंक यू जी ठीक है ओके नमस्ते""".split())
 
@@ -493,10 +494,23 @@ def gemini_generate(client, model: str, fallbacks: list[str] | None = None) -> G
     return _generate
 
 
+async def _any_backup(models: list[str], fn):
+    """Try each backup in turn. Whatever goes wrong with one, the next still gets its chance."""
+    last: Exception | None = None
+    for model in models:
+        try:
+            return await fn(model)
+        except Exception as e:  # noqa: BLE001
+            log.warning("backup %s failed: %s %s", model, type(e).__name__, str(e)[:200])
+            last = e
+    raise last  # type: ignore[misc]
+
+
 async def fastest(models: list[str], fn, hedge_after: float):
     """call_with_fallback, but when the first model is slow the second one races it."""
     main = asyncio.ensure_future(call_with_fallback(models[:1], fn))
     spare: asyncio.Future | None = None
+    again: asyncio.Future | None = None
     try:
         done, _ = await asyncio.wait({main}, timeout=hedge_after)
         if main in done and (not main.exception() or not models[1:] or not _busy(main.exception())):
@@ -504,8 +518,10 @@ async def fastest(models: list[str], fn, hedge_after: float):
         if not models[1:]:
             return await main
         log.info("Gemini %s is slow, also asking %s", models[0], models[1])
-        spare = asyncio.ensure_future(call_with_fallback(models[1:], fn))
-        waiting, last = {main, spare}, None
+        # The first request may simply be stuck, so ask the same model afresh as well as the backups.
+        spare = asyncio.ensure_future(_any_backup(models[1:], fn))
+        again = asyncio.ensure_future(call_with_fallback(models[:1], fn))
+        waiting, last = {main, spare, again}, None
         while waiting:
             done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
@@ -514,7 +530,7 @@ async def fastest(models: list[str], fn, hedge_after: float):
                 last = t.exception()
         raise last  # type: ignore[misc]
     finally:
-        for t in (main, spare):
+        for t in (main, spare, again):
             if t and not t.done():
                 t.cancel()
             elif t and not t.cancelled():

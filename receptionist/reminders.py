@@ -59,8 +59,8 @@ class Reminders:
     def remind(self, ref: str, *, force: bool = False) -> bool:
         """Start a reminder call for one booking. Returns False if it was already reminded."""
         b = self.store.get_booking(ref)
-        if not b or b["status"] != "booked":
-            return False
+        if not b or b["status"] != "booked" or b["phone"].startswith("client:"):
+            return False    # booked from a browser demo: there is no phone to ring
         allowed = None if force else (None,)
         if not self.store.set_reminder(ref, "calling", only_if=allowed):
             return False

@@ -160,6 +160,8 @@ def check_availability(ctx: CallContext, service: str, date: str, preferred_time
             reason = f"we are closed on {day:%A}"
         elif day < now.date():
             reason = "that date has passed"
+        elif day == now.date() and not nearby and now + timedelta(minutes=svc.minutes) > opening_window(biz, day)[1]:
+            reason = "it is too late for today, we are closed or about to close (not fully booked)"
         elif day > now.date() + timedelta(days=biz.booking_window_days):
             reason = f"we only take bookings up to {biz.booking_window_days} days ahead"
 
@@ -167,7 +169,7 @@ def check_availability(ctx: CallContext, service: str, date: str, preferred_time
     if reason:
         result.update(available=False, reason=reason)
     if nearby:
-        result["free_times"] = [t.strftime("%H:%M") for t in nearby]
+        result["free_times"] = [_say_time(t) for t in nearby]
         result["say"] = ", ".join(_say_time(t) for t in nearby)
         result["note"] = "These are examples, not every free time. For any other time, call check_availability with preferred_time."
         return result
@@ -177,7 +179,7 @@ def check_availability(ctx: CallContext, service: str, date: str, preferred_time
         slots = free_slots(biz, ctx.store, d, svc.minutes, now, limit=3)
         if slots:
             alternatives.append({"date": d.isoformat(), "day": _say_day(d, now.date()),
-                                 "free_times": [t.strftime("%H:%M") for t in slots]})
+                                 "free_times": [_say_time(t) for t in slots]})
     result.update(available=False, reason=result.get("reason") or "no free slots that day",
                   other_days=alternatives)
     return result
@@ -401,7 +403,11 @@ def confirm_booking(ctx: CallContext) -> dict:
     return {"confirmed": True, **_public(ctx.reminder, now_local(ctx.biz).date())}
 
 
-def take_message(ctx: CallContext, caller_name: str, message: str, urgent: bool = False) -> dict:
+def take_message(ctx: CallContext, message: str, caller_name: str = "", urgent: bool = False) -> dict:
+    if not clean_name(caller_name) or clean_name(caller_name).lower() in PLACEHOLDERS:
+        caller_name = ctx.store.last_name_for_phone(ctx.caller) or ""
+        if not caller_name and not urgent:
+            return {"next_step": "Nothing went wrong. Just ask the caller for their name, then call take_message again with it."}
     m = ctx.store.add_message(caller_name=clean_name(caller_name) or "Caller", phone=ctx.caller, message=message.strip()[:500],
                               urgent=urgent, call_sid=ctx.call_sid)
     ctx.outcome = ctx.outcome or "message"
@@ -556,7 +562,7 @@ DECLARATIONS = [
                 "message": {"type": "string", "description": "The message in plain English, with any details the owner needs."},
                 "urgent": {"type": "boolean"},
             },
-            "required": ["caller_name", "message"],
+            "required": ["message"],
         },
     },
     {

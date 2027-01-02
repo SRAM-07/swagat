@@ -8,12 +8,14 @@ answers the way its script says, and a call passes only if the right thing is in
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import statistics
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
+from pathlib import Path
 
 from .agent import Agent
 from .config import Business, Settings
@@ -24,6 +26,7 @@ from .tools import CallContext
 log = logging.getLogger("swagat.selftest")
 CALLER, OTHER = "+919800000001", "+919800000002"
 MAX_TURNS = 12
+SAVED = Path(__file__).parent / "practice_results.json"
 
 ASKS_NAME = re.compile(r"\bname\b|नाम", re.I)
 # A request for the name often isn't a question: "please tell me your name", "अपना नाम बता दीजिए".
@@ -128,6 +131,21 @@ def next_line(call: Call, heard: str, lines: list[str], answers: list[str]) -> s
     return "बस इतना ही, धन्यवाद।" if hindi else "Bas, thank you." if call.language == "hinglish" else "That's all, thank you. Bye."
 
 
+_ONES = {w: i + 1 for i, w in enumerate("one two three four five six seven eight nine".split())}
+_ONES |= {"एक": 1, "दो": 2, "तीन": 3, "चार": 4, "पाँच": 5, "पांच": 5, "छह": 6, "छः": 6, "छे": 6, "सात": 7, "आठ": 8, "नौ": 9}
+_HUNDREDS = re.compile(rf"({'|'.join(_ONES)})\s+(?:hundred|सौ)(?!\s+(?:and\s+)?(?:fifty|पचास))", re.I)
+
+
+def wrong_price(spoken: str, conversation: str, biz: Business) -> str:
+    """A price said out loud that belongs to none of the services this call was about."""
+    said = {int(n) for n in re.findall(r"(?:₹\s*)?(\d{3,4})\s*(?:rupees|रुप)", spoken)} | {int(n) for n in re.findall(r"₹\s*(\d{3,4})", spoken)}
+    said |= {_ONES[w.lower()] * 100 for w in _HUNDREDS.findall(re.sub(r"(?i)(thousand|हज़ार|हजार)\s+\S+\s+(hundred|सौ)", "", spoken))}
+    hindi = {"facial": "फेशियल", "haircut": "हेयरकट"}
+    about = [s for s in biz.services if (w := s.name.split("(")[0].strip().lower()) in conversation.lower() or hindi.get(w, "\0") in conversation]
+    bad = said - {s.price for s in about} if about else set()
+    return f"said a wrong price: {sorted(bad)}" if bad else ""
+
+
 def judge(call: Call, ctx: CallContext, spoken: str, today) -> str:
     """Empty if the call did its job, otherwise what went wrong."""
     mine = [b for b in ctx.store.upcoming_for_phone(CALLER, datetime(2000, 1, 1)) if b["status"] == "booked"]
@@ -184,7 +202,7 @@ async def run_call(call: Call, biz: Business, settings: Settings, generate, paus
         if ctx.pending:   # hung up or transferred
             break
     spoken = " ".join(t for who, t in transcript if who == "agent")
-    problem = error or judge(call, ctx, spoken, now.date())
+    problem = error or judge(call, ctx, spoken, now.date()) or wrong_price(spoken, " ".join(t for _, t in transcript), biz)
     return {"title": call.title, "language": call.language, "passed": not problem, "problem": problem,
             "turns": len(waits), "waits": waits, "transcript": transcript}
 
@@ -197,6 +215,12 @@ class SelfTest:
         self.results: list[dict] = []
         self.started: str | None = None
         self.running = False
+        self.saved: dict | None = None      # the last published run, kept in the repo so a restart doesn't lose it
+        if SAVED.exists():
+            try:
+                self.saved = json.loads(SAVED.read_text(encoding="utf-8"))
+            except ValueError:
+                log.exception("could not read %s", SAVED)
 
     async def run(self) -> None:
         if self.running:
@@ -212,6 +236,8 @@ class SelfTest:
             self.running = False
 
     def summary(self) -> dict:
+        if self.saved and not self.started:
+            return {**self.saved, "running": False}
         waits = sorted(w for r in self.results for w in r["waits"])
         by_language = {}
         for r in self.results:
