@@ -309,7 +309,8 @@ class Agent:
     async def _quick_bye(self, caller_text: str, on_text: TextSink | None) -> str:
         """"That's all, bye" needs a goodbye and nothing else. Calls we made ourselves must be settled first."""
         ctx = self.ctx
-        if self.awaiting or ((ctx.offer or ctx.reminder) and not ctx.settled) or not is_plain_bye(caller_text):
+        if self.awaiting or ((ctx.offer or ctx.reminder) and not ctx.settled) or not (
+                is_plain_bye(caller_text) or (ctx.settled and is_just_thanks(caller_text))):
             return ""
         line = GOODBYE["hindi" if ctx.language == "hindi" else "english"]
         run_tool(ctx, "end_call", {})
@@ -418,6 +419,13 @@ def is_plain_bye(text: str) -> bool:
     words = _words(text)
     return ("?" not in text and 0 < len(words) <= 12 and all(w in _BYE_WORDS for w in words)
             and bool(_BYE.search(" ".join(words))))
+
+
+def is_just_thanks(text: str) -> bool:
+    """"Thank you", "ok, great": on a call we made that is already settled, this is how people say goodbye."""
+    words = _words(text)
+    return "?" not in text and 0 < len(words) <= 8 and all(w in _BYE_WORDS for w in words) and not (
+        {"no", "nope", "nahi", "nahin", "नहीं"} & set(words))
 
 
 def said_goodbye(answer: str, caller_text: str) -> bool:

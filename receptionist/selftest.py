@@ -31,8 +31,9 @@ SAVED = Path(__file__).parent / "practice_results.json"
 ASKS_NAME = re.compile(r"\bname\b|नाम", re.I)
 # A request for the name often isn't a question: "please tell me your name", "अपना नाम बता दीजिए".
 REQUEST = re.compile(r"\?|please|tell me|may i|could|बता|जान", re.I)
-# "Would you like to book it?" gets a yes only from someone who rang to book.
-OFFERS = re.compile(r"(like|want) to book|(बुक|करना|करवाना) .{0,12}चाह", re.I)
+# "Would you like to cancel it?", "बदल दूँ?": a yes from someone who rang for exactly that. Not "anything else?".
+OFFERS = re.compile(r"\b(like|want) (me )?to\b|दूँ|दूं|करूँ(?!गी)|करूं(?!गी)|चाह(?!िए)", re.I)
+MORE = re.compile(r"another|else|कुछ और|कोई और|और कुछ|और कोई", re.I)
 ASKS_YES = re.compile(r"shall i|should i|go ahead|want me to|कर दूँ|कर दूं|करूँ(?!गी)|करूं(?!गी)", re.I)
 
 
@@ -128,7 +129,8 @@ def next_line(call: Call, heard: str, lines: list[str], answers: list[str]) -> s
             return f"{yes} {name}" if wants_name else yes   # asked both at once: a real caller answers both
     if wants_name:
         return name
-    if call.booked and not lines and OFFERS.search(heard):
+    came_for_it = call.booked or any(phone == CALLER for phone, *_ in call.seed)   # to book, move or cancel
+    if came_for_it and not lines and "?" in heard and OFFERS.search(heard) and not MORE.search(heard):
         return {"hindi": "जी हाँ।", "hinglish": "Haan ji."}.get(call.language, "Yes please.")
     if lines:
         return lines.pop(0)

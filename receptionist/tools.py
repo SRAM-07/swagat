@@ -356,6 +356,8 @@ def join_waitlist(ctx: CallContext, customer_name: str, service: str, date: str,
 def accept_offer(ctx: CallContext) -> dict:
     if not (ctx.offer and ctx.waitlister):
         return {"error": "this is not a waitlist offer call"}
+    if ctx.settled:   # a "thank you" after the yes must never try to book the same slot twice
+        return {"booked": True, "already_done": "The slot is theirs and they know it. Just say a short goodbye and call end_call."}
     entry, start = ctx.offer["entry"], ctx.offer["start"]
     biz = ctx.biz
     booking = ctx.store.create_booking(
@@ -388,6 +390,8 @@ def accept_offer(ctx: CallContext) -> dict:
 def decline_offer(ctx: CallContext, keep_on_waitlist: bool = True) -> dict:
     if not (ctx.offer and ctx.waitlister):
         return {"error": "this is not a waitlist offer call"}
+    if ctx.settled:
+        return {"error": "they already accepted and the slot is booked; if they changed their mind, use cancel_appointment"}
     if not keep_on_waitlist:
         ctx.store.set_waitlist_status(ctx.offer["entry"]["id"], "removed")
     ctx.waitlister.offer_finished(ctx.offer["id"], "declined")
