@@ -1245,3 +1245,33 @@ def test_browser_demo_bookings_get_no_reminder_call(settings):
     r = Reminders(biz, settings, store, Notifier(settings), dialer=lambda *a: rang.append(a))
     r.run_inline = True
     assert r.remind(b["ref"]) is False and not rang
+
+
+def test_models_that_do_not_exist_are_found_at_start_up():
+    import asyncio
+    from types import SimpleNamespace as NS
+    from receptionist.agent import gemini_generate
+
+    async def one():
+        yield model_turn(text("ok"))
+
+    async def stream(model, contents, config):
+        if model == "gone":
+            raise ValueError("404 models/gone is not found")
+        if model == "picky" and config.thinking_config:
+            raise ValueError("400 thinking level is not supported")
+        if model == "busy":
+            raise RuntimeError("503 UNAVAILABLE")
+        return one()
+
+    g = gemini_generate(NS(aio=NS(models=NS(generate_content_stream=stream))), "main", ["gone", "picky", "busy"])
+    assert asyncio.run(g.check()) == {"main": True, "gone": False, "picky": True, "busy": True}
+
+
+def test_practice_caller_accepts_an_offer_only_when_they_came_to_book():
+    from receptionist.selftest import CALLS, next_line
+    books = next(c for c in CALLS if c.title == "Books a facial" and c.language == "hinglish")
+    asks = next(c for c in CALLS if c.title == "Asks the price")
+    assert next_line(books, "दोपहर दो बजे फेशियल का स्लॉट खाली है। क्या आप इसे बुक करना चाहती हैं?", [], []) == "Haan ji."
+    assert "धन्यवाद" in next_line(asks, "नौ सौ रुपये का है। क्या आप फेशियल बुक करना चाहती हैं?", [], [])
+    assert "धन्यवाद" in next_line(asks, "स्लॉट खाली होते ही मैं आपको कॉल करूँगी।", [], [])
