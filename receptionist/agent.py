@@ -396,7 +396,7 @@ def is_plain_yes(text: str) -> bool:
 
 # The same idea for goodbyes: "bye, and one more thing" has other words in it, so it still goes to Gemini.
 _BYE = re.compile(r"\b(bye|goodbye|good bye|that's all|thats all|that is all|that's it|nothing else|bas|alvida)\b|(?<!\S)(बाय|बस|अलविदा)(?!\S)")
-_BYE_WORDS = set("""bye by goodbye good that's thats that is all it for now today nothing else no nope ok okay alright great thanks thank you
+_BYE_WORDS = set("""bye by goodbye good that's thats that is all it for now today nothing else no nope ok okay alright great thanks thank you dhanyabad daniabad danyavaad danyavad
     so much very have a nice day bas alvida itna hi nahi nahin aur kuch dhanyavaad dhanyavad shukriya ji theek thik hai
     बाय बस अलविदा इतना ही नहीं और कुछ धन्यवाद शुक्रिया थैंक्यू थैंक यू जी ठीक है ओके नमस्ते""".split())
 
@@ -426,6 +426,14 @@ def is_just_thanks(text: str) -> bool:
     words = _words(text)
     return "?" not in text and 0 < len(words) <= 8 and all(w in _BYE_WORDS for w in words) and not (
         {"no", "nope", "nahi", "nahin", "नहीं"} & set(words))
+
+
+def only_a_farewell(text: str) -> bool:
+    """A word or two after our goodbye is a thank-you, even when it was misheard ("Daniabad"), unless it asks for something."""
+    words = _words(text)
+    return "?" not in text and len(words) <= 2 and not (set(words) & set(
+        """no nope wait stop cancel change hold hello sorry what nahi nahin ruko rukiye suno suniye hello
+        नहीं रुको रुकिए रुकिये सुनो सुनिए कैंसल कैंसिल रद्द हैलो हेलो क्या""".split()))
 
 
 def said_goodbye(answer: str, caller_text: str) -> bool:

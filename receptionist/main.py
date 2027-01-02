@@ -18,7 +18,7 @@ from xml.sax.saxutils import quoteattr
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 
-from .agent import Agent, gemini_generate
+from .agent import Agent, gemini_generate, only_a_farewell
 from .config import DAYS, Settings, load_business, load_profile
 from .notify import Notifier, QuietNotifier
 from .scheduling import now_local
@@ -334,6 +334,7 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
         silence_task: asyncio.Task | None = None
         warm_task: asyncio.Task | None = None
         failures = 0
+        leaving = False     # a call we made is settled and we've said goodbye
 
         async def send(payload: dict) -> None:
             await ws.send_text(json.dumps(payload, ensure_ascii=False))
@@ -373,8 +374,10 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
 
         async def watch_silence(after: str) -> None:
             """If the caller goes quiet, check on them once, then say goodbye instead of holding the line."""
+            nonlocal leaving
             if ctx and ctx.settled:  # we called them and it's done: a short pause means they're done too
                 await timer(5 + len(after) / 13)
+                leaving = True
                 await say(in_language("Thank you, goodbye!", "धन्यवाद, नमस्ते!"))
                 await asyncio.sleep(3)
                 await finish("hangup", "all done", "completed")
@@ -536,6 +539,10 @@ def create_app(settings: Settings | None = None, generate=None, business_file=No
                     text = (message.get("voicePrompt") or "").strip()
                     if not text:
                         continue
+                    if leaving and only_a_farewell(text):
+                        ctx.store.append_turn(ctx.call_sid, "caller", text)
+                        continue    # both sides have said goodbye: let the call end, don't start again
+                    leaving = False
                     listen_for_silence(on=False)
                     await stop(task)
                     task = asyncio.create_task(reply_to(text))
