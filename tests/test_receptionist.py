@@ -28,7 +28,10 @@ def ctx(settings):
 
 
 def an_open_day(biz):
-    return next_open_days(biz, now_local(biz).date() + timedelta(days=1))[0]
+    """The next day that is open all evening: Sundays close at six."""
+    from receptionist.scheduling import opening_window
+    days = next_open_days(biz, now_local(biz).date() + timedelta(days=1))
+    return next(d for d in days if opening_window(biz, d)[1].hour >= 20)
 
 
 def test_free_slots_respect_capacity_and_hours(ctx):
@@ -1135,7 +1138,7 @@ def test_a_slow_model_is_covered_by_a_word_and_a_second_model(settings, monkeypa
         await asyncio.sleep(1 if model == "main" else 0.01)
         return model
 
-    assert asyncio.run(ag.fastest(["main", "spare"], fn, 0.02)) == "spare" and asked == ["main", "spare"]
+    assert asyncio.run(ag.fastest(["main", "spare"], fn, 0.02)) == "spare" and sorted(asked) == ["main", "main", "spare"]
     asked.clear()
     assert asyncio.run(ag.fastest(["quick", "spare"], fn, 0.5)) == "quick" and asked == ["quick"]
 
@@ -1174,3 +1177,71 @@ def test_only_the_owner_can_start_practice_calls(secured):
     client = TestClient(create_app(secured, generate=generate, background=False))
     assert client.post("/api/selftest").status_code == 401
     assert client.get("/api/selftest").json()["done"] == 0 and "Practice calls" in client.get("/selftest").text
+
+
+def test_a_stuck_request_is_rescued_by_any_model_that_works(caplog):
+    """Seen live: the main model hung, the first backup refused, and nobody asked the others."""
+    import asyncio
+    from receptionist.agent import fastest
+    asked = []
+
+    async def fn(model):
+        asked.append(model)
+        if model == "main":
+            await asyncio.sleep(5)
+        if model == "broken":
+            raise ValueError("400 not supported")
+        return f"ok from {model}"
+
+    assert asyncio.run(fastest(["main", "broken", "third"], fn, 0.01)) == "ok from third"
+    assert "backup broken failed: ValueError 400 not supported" in caplog.text
+
+    async def stuck_once(model):
+        if model != "main":
+            raise ValueError("no")
+        asked.append("x")
+        if asked.count("x") == 1:
+            await asyncio.sleep(5)
+        return "fresh request"
+
+    assert asyncio.run(fastest(["main", "a", "b"], stuck_once, 0.01)) == "fresh request"
+
+
+def test_words_speech_recognition_really_produced():
+    from receptionist.agent import is_plain_bye, is_plain_yes
+    assert is_plain_yes("हां, वह कर दीजिए.") and is_plain_yes("हां, book कर दीजिए.") and is_plain_bye("That's all by.")
+    assert not is_plain_yes("वह नहीं") and not is_plain_bye("by tomorrow")
+
+
+def test_practice_calls_catch_a_wrong_price(ctx):
+    from receptionist.selftest import wrong_price
+    biz = ctx.biz
+    assert wrong_price("It is six hundred rupees for a facial.", "facial", biz) and wrong_price("फेशियल छह सौ रुपए का है", "फेशियल", biz)
+    assert not wrong_price("A facial is nine hundred rupees.", "facial", biz) and not wrong_price("फेशियल नौ सौ रुपए", "फेशियल", biz)
+    assert not wrong_price("Colour is one thousand eight hundred rupees.", "hair colour", biz)
+    assert not wrong_price("Haircuts are three hundred or six hundred rupees.", "haircut", biz)
+
+
+def test_a_message_without_a_name_is_not_reported_as_a_failure(ctx):
+    from receptionist.tools import run_tool
+    got = run_tool(ctx, "take_message", {"message": "left my glasses"})
+    assert "ask the caller for their name" in got["next_step"] and not ctx.store.recent_messages()
+    assert run_tool(ctx, "take_message", {"message": "left my glasses", "caller_name": "Priya"})["saved"]
+
+
+def test_saved_practice_results_survive_a_restart(settings, tmp_path, monkeypatch):
+    from receptionist import selftest
+    monkeypatch.setattr(selftest, "SAVED", tmp_path / "r.json")
+    (tmp_path / "r.json").write_text(json.dumps({"passed": 30, "done": 32, "started": "x", "running": True, "results": []}))
+    got = selftest.SelfTest(load_business(), settings, None).summary()
+    assert got["passed"] == 30 and got["running"] is False
+
+
+def test_browser_demo_bookings_get_no_reminder_call(settings):
+    from receptionist.reminders import Reminders
+    biz, store, rang = load_business(), Store(settings.db_path), []
+    b = store.create_booking(customer_name="Ram", phone="client:web-1", service="Facial", language="hindi", call_sid="x", minutes=60,
+                             start=datetime.combine(an_open_day(biz), datetime.min.time()).replace(hour=14), is_free=lambda: True)
+    r = Reminders(biz, settings, store, Notifier(settings), dialer=lambda *a: rang.append(a))
+    r.run_inline = True
+    assert r.remind(b["ref"]) is False and not rang
